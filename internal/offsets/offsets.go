@@ -85,23 +85,25 @@ func EnsureTopic(ctx context.Context, adm *kadm.Client) error {
 	return nil
 }
 
-// Load returns the latest token stored for pipelineID, or nil if none.
-// It reads the whole topic; compaction keeps that small.
-func Load(ctx context.Context, adm *kadm.Client, seeds []string, pipelineID string) (bson.Raw, error) {
-	ends, err := adm.ListEndOffsets(ctx, Topic)
-	if err != nil {
-		return nil, fmt.Errorf("list %s end offsets: %w", Topic, err)
-	}
-	end, ok := ends.Lookup(Topic, 0)
-	if !ok || end.Err != nil {
-		return nil, fmt.Errorf("list %s end offsets: %v", Topic, end.Err)
-	}
-	if end.Offset == 0 {
-		return nil, nil
-	}
+// Marker builds a record for the startup barrier. The pipeline commits it in
+// a transaction, then calls Load with its offset. The '#' cannot appear in a
+// pipeline ID, so the marker never overwrites a stored token.
+func Marker(pipelineID string, now time.Time) *kgo.Record {
+	return &kgo.Record{Topic: Topic, Key: []byte(pipelineID + "#start"), Value: []byte(now.UTC().Format(time.RFC3339Nano))}
+}
 
+// Load returns the latest committed token for pipelineID, or nil if none. It
+// reads with read_committed until it has seen offset until, the offset of a
+// committed marker. Stopping at a committed record we wrote ourselves always
+// ends: stopping at the last stable offset can hang when the log ends in
+// aborted records or transaction markers, which read_committed never returns.
+func Load(ctx context.Context, seeds []string, pipelineID string, until int64) (bson.Raw, error) {
 	cl, err := kgo.NewClient(
 		kgo.SeedBrokers(seeds...),
+		kgo.FetchIsolationLevel(kgo.ReadCommitted()),
+		// A read_committed fetch can wait the full fetch.max.wait (default
+		// 5s) for the last stable offset to move; keep startup quick.
+		kgo.FetchMaxWait(200*time.Millisecond),
 		kgo.ConsumePartitions(map[string]map[int32]kgo.Offset{Topic: {0: kgo.NewOffset().AtStart()}}),
 	)
 	if err != nil {
@@ -111,7 +113,7 @@ func Load(ctx context.Context, adm *kadm.Client, seeds []string, pipelineID stri
 
 	var latest []byte
 	found := false
-	for last := int64(-1); last < end.Offset-1; {
+	for last := int64(-1); last < until; {
 		fetches := cl.PollFetches(ctx)
 		if err := fetches.Err(); err != nil {
 			return nil, fmt.Errorf("read %s: %w", Topic, err)

@@ -175,7 +175,7 @@ func TestIdleStreamTokenAdvances(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer cs.Close(ctx)
-	first, err := source.Read(ctx, cs, 10, 100*time.Millisecond)
+	first, err := source.Read(ctx, cs, source.Limits{Events: 10, Bytes: 1 << 20, Wait: 100 * time.Millisecond})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -185,7 +185,7 @@ func TestIdleStreamTokenAdvances(t *testing.T) {
 		t.Fatal(err)
 	}
 	for range 50 {
-		b, err := source.Read(ctx, cs, 10, 100*time.Millisecond)
+		b, err := source.Read(ctx, cs, source.Limits{Events: 10, Bytes: 1 << 20, Wait: 100 * time.Millisecond})
 		if err != nil {
 			t.Fatal(err)
 		}
