@@ -1,0 +1,6 @@
+/mcdc
+/dist/
+/mcdc.yaml
+.env
+.claude/settings.local.json
+.idea/
