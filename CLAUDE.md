@@ -158,7 +158,10 @@ test/chaos/            crash/restart correctness tests
 - ALWAYS propose a plan and wait for my explicit approval before writing code.
 - One milestone at a time; small, reviewable commits.
 - Tests alongside code; run them before declaring done.
-- Never `git push` — I review every diff and push myself.
+- Branches and pull requests for every change. Never commit or push to `main`
+  directly. Work on a branch (`feat/...`, `fix/...`, `docs/...`, `test/...`,
+  `ci/...`), push the branch, open a PR with `gh pr create`. I review and merge;
+  never merge a PR yourself.
 - Verify MongoDB/Kafka/Debezium behavior against official docs when uncertain;
   never assume transaction or change-stream semantics.
 - Be direct; flag bad design choices, including mine.
