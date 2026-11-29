@@ -1,0 +1,500 @@
+//go:build chaos
+
+// Package chaos runs the real mcdc binary against the docker-compose stack and
+// checks exactly-once delivery under kill -9 and under bursts of writes.
+//
+//	docker compose -f deploy/docker-compose.yml up -d --wait
+//	go test -tags chaos -v -timeout 30m ./test/chaos/
+//
+// Sizes: MCDC_CHAOS_N (mutations, default 10000), MCDC_CHAOS_KILLS (default
+// 25), MCDC_BURST_DOCS (documents per burst, default 50000).
+package chaos
+
+import (
+	"bufio"
+	"cmp"
+	"context"
+	"fmt"
+	"math/rand/v2"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
+	"syscall"
+	"testing"
+	"time"
+
+	"github.com/twmb/franz-go/pkg/kadm"
+	"github.com/twmb/franz-go/pkg/kgo"
+	"go.mongodb.org/mongo-driver/v2/bson"
+	"go.mongodb.org/mongo-driver/v2/mongo"
+	"go.mongodb.org/mongo-driver/v2/mongo/options"
+)
+
+var (
+	mongoURI = cmp.Or(os.Getenv("MCDC_MONGO_URI"), "mongodb://localhost:27017/?replicaSet=rs0")
+	broker   = "localhost:19092"
+	bin      string // path of the mcdc binary built by TestMain
+)
+
+const partitions = 6
+
+func TestMain(m *testing.M) {
+	dir, err := os.MkdirTemp("", "mcdc-chaos")
+	if err != nil {
+		panic(err)
+	}
+	bin = filepath.Join(dir, "mcdc")
+	build := exec.Command("go", "build", "-o", bin, "github.com/anand-codes-with-ai/mcdc/cmd/mcdc")
+	build.Stdout, build.Stderr = os.Stdout, os.Stderr
+	if err := build.Run(); err != nil {
+		panic(err)
+	}
+	code := m.Run()
+	os.RemoveAll(dir)
+	os.Exit(code)
+}
+
+func envInt(name string, def int) int {
+	if v, err := strconv.Atoi(os.Getenv(name)); err == nil && v > 0 {
+		return v
+	}
+	return def
+}
+
+// setup is one test's isolated pipeline: database, topics and config file.
+type setup struct {
+	t      *testing.T
+	id, db string
+	colls  []string
+	mdb    *mongo.Database
+	cfg    string
+	log    *os.File
+}
+
+func newSetup(t *testing.T, colls ...string) *setup {
+	t.Helper()
+	id := fmt.Sprintf("%s-%d", strings.ToLower(t.Name()), time.Now().UnixNano())
+	s := &setup{t: t, id: id, db: "db" + strconv.FormatInt(time.Now().UnixNano(), 10), colls: colls}
+
+	mc, err := mongo.Connect(options.Client().ApplyURI(mongoURI))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { mc.Disconnect(context.Background()) })
+	s.mdb = mc.Database(s.db)
+
+	kc, err := kgo.NewClient(kgo.SeedBrokers(broker))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer kc.Close()
+	if _, err := kadm.NewClient(kc).CreateTopics(context.Background(), partitions, 1, nil, s.topics()...); err != nil {
+		t.Fatal(err)
+	}
+
+	dir := t.TempDir()
+	s.cfg = filepath.Join(dir, "mcdc.yaml")
+	cfg := fmt.Sprintf(`pipelines:
+  - id: %s
+    mongo: {uri: %q, database: %s, collections: [%s]}
+    kafka: {brokers: [%q], topic_prefix: %s}
+    format: raw
+`, id, mongoURI, s.db, strings.Join(colls, ", "), broker, id)
+	if err := os.WriteFile(s.cfg, []byte(cfg), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if s.log, err = os.Create(filepath.Join(dir, "mcdc.log")); err != nil {
+		t.Fatal(err)
+	}
+	return s
+}
+
+func (s *setup) topics() []string {
+	ts := make([]string, len(s.colls))
+	for i, c := range s.colls {
+		ts[i] = s.id + "." + s.db + "." + c
+	}
+	return ts
+}
+
+// proc is a running mcdc process.
+type proc struct {
+	cmd  *exec.Cmd
+	done chan error
+}
+
+func (s *setup) start() *proc {
+	s.t.Helper()
+	cmd := exec.Command(bin, "-config", s.cfg)
+	cmd.Stdout, cmd.Stderr = s.log, s.log
+	if err := cmd.Start(); err != nil {
+		s.t.Fatal(err)
+	}
+	p := &proc{cmd: cmd, done: make(chan error, 1)}
+	go func() { p.done <- cmd.Wait() }()
+	return p
+}
+
+// kill sends SIGKILL. It fails the test if mcdc had already exited by itself.
+func (s *setup) kill(p *proc) {
+	s.t.Helper()
+	select {
+	case err := <-p.done:
+		s.t.Fatalf("mcdc exited by itself: %v\n%s", err, s.logTail())
+	default:
+	}
+	_ = p.cmd.Process.Signal(syscall.SIGKILL)
+	<-p.done
+}
+
+// stop sends SIGTERM and waits for a clean exit.
+func (s *setup) stop(p *proc) {
+	s.t.Helper()
+	_ = p.cmd.Process.Signal(syscall.SIGTERM)
+	select {
+	case err := <-p.done:
+		if err != nil {
+			s.t.Errorf("mcdc exit: %v\n%s", err, s.logTail())
+		}
+	case <-time.After(60 * time.Second):
+		_ = p.cmd.Process.Kill()
+		s.t.Errorf("mcdc did not stop on SIGTERM")
+	}
+}
+
+func (s *setup) logTail() string {
+	b, _ := os.ReadFile(s.log.Name())
+	lines := strings.Split(strings.TrimSpace(string(b)), "\n")
+	return strings.Join(lines[max(0, len(lines)-20):], "\n")
+}
+
+// waitStreaming inserts probe documents until one is visible to a
+// read_committed consumer. Probes have string _ids starting with "probe".
+func (s *setup) waitStreaming() {
+	s.t.Helper()
+	cl := s.consumer(kgo.ReadCommitted())
+	defer cl.Close()
+	for i := 0; i < 120; i++ {
+		if _, err := s.mdb.Collection(s.colls[0]).InsertOne(context.Background(), bson.D{{Key: "_id", Value: fmt.Sprintf("probe%d", i)}}); err != nil {
+			s.t.Fatal(err)
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+		f := cl.PollFetches(ctx)
+		cancel()
+		if f.NumRecords() > 0 {
+			return
+		}
+	}
+	s.t.Fatalf("mcdc did not start streaming\n%s", s.logTail())
+}
+
+func (s *setup) consumer(iso kgo.IsolationLevel) *kgo.Client {
+	s.t.Helper()
+	cl, err := kgo.NewClient(kgo.SeedBrokers(broker), kgo.ConsumeTopics(s.topics()...),
+		kgo.ConsumeResetOffset(kgo.NewOffset().AtStart()), kgo.FetchIsolationLevel(iso),
+		kgo.FetchMaxWait(200*time.Millisecond))
+	if err != nil {
+		s.t.Fatal(err)
+	}
+	return cl
+}
+
+type event struct {
+	Op  string `bson:"operationType"`
+	Key struct {
+		ID any `bson:"_id"`
+	} `bson:"documentKey"`
+	Full   bson.M `bson:"fullDocument"`
+	Update struct {
+		Fields bson.M `bson:"updatedFields"`
+	} `bson:"updateDescription"`
+}
+
+// readAll consumes every topic from the start until want non-probe events are
+// seen (or timeout), then keeps reading until quiet so extras show up too.
+// It returns "coll/_id" -> ops in topic order.
+func (s *setup) readAll(iso kgo.IsolationLevel, want int, timeout time.Duration) (map[string][]string, int) {
+	got, records, _ := s.readAllAt(iso, want, timeout)
+	return got, records
+}
+
+// readAllAt is readAll that also returns when the want-th event was read.
+func (s *setup) readAllAt(iso kgo.IsolationLevel, want int, timeout time.Duration) (map[string][]string, int, time.Time) {
+	s.t.Helper()
+	cl := s.consumer(iso)
+	defer cl.Close()
+	got := map[string][]string{}
+	n, records := 0, 0
+	var reached time.Time
+	deadline := time.Now().Add(timeout)
+	quietSince := time.Time{}
+	for time.Now().Before(deadline) {
+		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		f := cl.PollFetches(ctx)
+		cancel()
+		if f.NumRecords() == 0 {
+			if n >= want {
+				if quietSince.IsZero() {
+					quietSince = time.Now()
+				} else if time.Since(quietSince) > 3*time.Second {
+					break
+				}
+			}
+			continue
+		}
+		quietSince = time.Time{}
+		f.EachRecord(func(r *kgo.Record) {
+			records++
+			var ev event
+			if err := bson.UnmarshalExtJSON(r.Value, true, &ev); err != nil {
+				s.t.Fatalf("decode %s: %v", r.Value, err)
+			}
+			if id, ok := ev.Key.ID.(string); ok && strings.HasPrefix(id, "probe") {
+				return
+			}
+			coll := r.Topic[strings.LastIndex(r.Topic, ".")+1:]
+			k := fmt.Sprintf("%s/%v", coll, ev.Key.ID)
+			got[k] = append(got[k], opString(ev))
+			if n++; n == want {
+				reached = time.Now()
+			}
+		})
+	}
+	return got, records, reached
+}
+
+func opString(ev event) string {
+	switch ev.Op {
+	case "insert":
+		return fmt.Sprintf("i%v", ev.Full["seq"])
+	case "update":
+		return fmt.Sprintf("u%v", ev.Update.Fields["seq"])
+	case "delete":
+		return "d"
+	}
+	return ev.Op
+}
+
+// compare reports lost, duplicated and out-of-order events per document.
+func compare(t *testing.T, want, got map[string][]string) (lost, dup, reordered int) {
+	t.Helper()
+	for k, w := range want {
+		g := got[k]
+		if strings.Join(g, ",") == strings.Join(w, ",") {
+			continue
+		}
+		wc, gc := map[string]int{}, map[string]int{}
+		for _, op := range w {
+			wc[op]++
+		}
+		for _, op := range g {
+			gc[op]++
+		}
+		for op, c := range wc {
+			lost += max(0, c-gc[op])
+		}
+		for op, c := range gc {
+			dup += max(0, c-wc[op])
+		}
+		if lost == 0 && dup == 0 {
+			reordered++
+		}
+		if lost+dup+reordered <= 5 {
+			t.Errorf("%s:\n got %v\nwant %v", k, g, w)
+		}
+	}
+	for k, g := range got {
+		if _, ok := want[k]; !ok {
+			dup += len(g)
+			t.Errorf("%s: unexpected events %v", k, g)
+		}
+	}
+	return lost, dup, reordered
+}
+
+// TestChaosKill9 kills mcdc with SIGKILL at random points while writers keep
+// the database busy, then checks every mutation arrived exactly once and in
+// order per document. Writers send ordered bulk writes so transactions are
+// large and kills land inside them.
+func TestChaosKill9(t *testing.T) {
+	kills := envInt("MCDC_CHAOS_KILLS", 25)
+	s := newSetup(t, "a", "b")
+	p := s.start()
+	s.waitStreaming()
+
+	const writers, docsPerColl, bulk = 4, 2000, 100
+	var (
+		mu   sync.Mutex
+		want = map[string][]string{}
+		wg   sync.WaitGroup
+	)
+	stopWriting := make(chan struct{})
+	start := time.Now()
+	for w := range writers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			rng := rand.New(rand.NewPCG(uint64(w), uint64(start.UnixNano())))
+			exists, seq := map[string]bool{}, map[string]int32{}
+			local := map[string][]string{}
+			defer func() {
+				mu.Lock()
+				for k, ops := range local {
+					want[k] = ops
+				}
+				mu.Unlock()
+			}()
+			for {
+				select {
+				case <-stopWriting:
+					return
+				default:
+				}
+				coll := s.colls[rng.IntN(len(s.colls))]
+				var models []mongo.WriteModel
+				var ops []func() // expectations, applied only if the bulk write succeeds
+				for range bulk {
+					id := int32(rng.IntN(docsPerColl/writers)*writers + w) // this writer's docs only
+					k := fmt.Sprintf("%s/%d", coll, id)
+					seq[k]++
+					sq := seq[k]
+					switch {
+					case !exists[k]:
+						models = append(models, mongo.NewInsertOneModel().SetDocument(bson.D{{Key: "_id", Value: id}, {Key: "seq", Value: sq}}))
+						ops = append(ops, func() { local[k] = append(local[k], fmt.Sprintf("i%d", sq)) })
+						exists[k] = true
+					case rng.IntN(5) == 0:
+						models = append(models, mongo.NewDeleteOneModel().SetFilter(bson.D{{Key: "_id", Value: id}}))
+						ops = append(ops, func() { local[k] = append(local[k], "d") })
+						exists[k] = false
+					default:
+						models = append(models, mongo.NewUpdateOneModel().SetFilter(bson.D{{Key: "_id", Value: id}}).
+							SetUpdate(bson.D{{Key: "$set", Value: bson.D{{Key: "seq", Value: sq}}}}))
+						ops = append(ops, func() { local[k] = append(local[k], fmt.Sprintf("u%d", sq)) })
+					}
+				}
+				if _, err := s.mdb.Collection(coll).BulkWrite(context.Background(), models, options.BulkWrite().SetOrdered(true)); err != nil {
+					t.Error(err)
+					return
+				}
+				for _, op := range ops {
+					op()
+				}
+				time.Sleep(50 * time.Millisecond)
+			}
+		}()
+	}
+
+	// Kill at random points 0.1s to 3s after each start.
+	for range kills {
+		time.Sleep(time.Duration(100+rand.IntN(2900)) * time.Millisecond)
+		s.kill(p)
+		p = s.start()
+	}
+	close(stopWriting)
+	wg.Wait()
+	writeTime := time.Since(start)
+
+	total := 0
+	for _, ops := range want {
+		total += len(ops)
+	}
+	got, committedRecords := s.readAll(kgo.ReadCommitted(), total, 5*time.Minute)
+	s.stop(p)
+	_, uncommittedRecords := s.readAll(kgo.ReadUncommitted(), 0, 2*time.Minute)
+
+	lost, dup, reordered := compare(t, want, got)
+	aborted := uncommittedRecords - committedRecords
+	t.Logf("CHAOS RESULT: mutations=%d kills=%d lost=%d duplicated=%d reordered_docs=%d "+
+		"aborted_records_seen_by_read_uncommitted=%d write_time=%s",
+		total, kills, lost, dup, reordered, aborted, writeTime.Round(time.Second))
+	if aborted == 0 {
+		t.Log("warning: no aborted records seen; the kills may not have hit open transactions")
+	}
+}
+
+// TestBurst writes as fast as Mongo accepts: bulk inserts from parallel
+// writers, then an updateMany and a deleteMany that each touch many documents
+// in one operation. Every event must arrive exactly once; throughput is logged.
+func TestBurst(t *testing.T) {
+	docs := envInt("MCDC_BURST_DOCS", 50000)
+	s := newSetup(t, "a", "b")
+	p := s.start()
+	defer s.stop(p)
+	s.waitStreaming()
+
+	want := map[string][]string{}
+	for _, c := range s.colls {
+		for id := range docs / len(s.colls) {
+			k := fmt.Sprintf("%s/%d", c, id)
+			want[k] = []string{"i0", "u1"}
+			if id%2 == 0 {
+				want[k] = append(want[k], "d")
+			}
+		}
+	}
+	total := 0
+	for _, ops := range want {
+		total += len(ops)
+	}
+
+	start := time.Now()
+	ctx := context.Background()
+	var wg sync.WaitGroup
+	const writers, chunk = 8, 1000
+	for _, c := range s.colls {
+		coll := s.mdb.Collection(c)
+		per := docs / len(s.colls)
+		for w := range writers {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for from := w * chunk; from < per; from += writers * chunk {
+					batch := make([]any, 0, chunk)
+					for id := from; id < min(from+chunk, per); id++ {
+						batch = append(batch, bson.D{{Key: "_id", Value: int32(id)}, {Key: "seq", Value: int32(0)}, {Key: "pad", Value: strings.Repeat("x", 200)}})
+					}
+					if _, err := coll.InsertMany(ctx, batch, options.InsertMany().SetOrdered(false)); err != nil {
+						t.Error(err)
+					}
+				}
+			}()
+		}
+	}
+	wg.Wait()
+	for _, c := range s.colls {
+		if _, err := s.mdb.Collection(c).UpdateMany(ctx, bson.D{}, bson.D{{Key: "$set", Value: bson.D{{Key: "seq", Value: int32(1)}}}}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := s.mdb.Collection(c).DeleteMany(ctx, bson.D{{Key: "_id", Value: bson.D{{Key: "$mod", Value: bson.A{2, 0}}}}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeTime := time.Since(start)
+
+	got, _, reached := s.readAllAt(kgo.ReadCommitted(), total, 10*time.Minute)
+	elapsed := reached.Sub(start)
+	lost, dup, reordered := compare(t, want, got)
+	t.Logf("BURST RESULT: events=%d lost=%d duplicated=%d reordered_docs=%d write_time=%s end_to_end=%s events_per_sec=%d",
+		total, lost, dup, reordered, writeTime.Round(time.Millisecond), elapsed.Round(time.Millisecond),
+		int(float64(total)/elapsed.Seconds()))
+	logProgress(t, s.log.Name())
+}
+
+// logProgress copies mcdc's progress lines (throughput and lag) into the test log.
+func logProgress(t *testing.T, path string) {
+	f, err := os.Open(path)
+	if err != nil {
+		return
+	}
+	defer f.Close()
+	sc := bufio.NewScanner(f)
+	for sc.Scan() {
+		if strings.Contains(sc.Text(), "msg=progress") {
+			t.Log(sc.Text())
+		}
+	}
+}
