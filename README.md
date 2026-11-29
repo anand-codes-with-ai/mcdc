@@ -2,7 +2,7 @@
 
 Lightweight MongoDB to Kafka/Redpanda change data capture in a single Go binary.
 
-> **Status: early development (milestone 1 of 5). Not usable yet.**
+> **Status: early development (milestone 2 of 5). At-least-once raw mode only; not production ready.**
 
 Goals for v0.1:
 
@@ -17,7 +17,7 @@ Goals for v0.1:
 go test ./...                                          # unit tests
 docker compose -f deploy/docker-compose.yml up -d --wait
 go test -tags integration ./test/integration/          # needs the compose stack
-go run ./cmd/mcdc -config mcdc.example.yaml            # validates the config
+go run ./cmd/mcdc -check -config mcdc.example.yaml     # validates the config
 ```
 
 ## License

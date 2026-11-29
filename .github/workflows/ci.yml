@@ -18,7 +18,7 @@ jobs:
           go-version: stable
       - run: go vet ./... && go vet -tags integration ./...
       - run: go test -race ./...
-      - run: CGO_ENABLED=0 go build -o mcdc ./cmd/mcdc && ./mcdc -config mcdc.example.yaml
+      - run: CGO_ENABLED=0 go build -o mcdc ./cmd/mcdc && ./mcdc -check -config mcdc.example.yaml
 
   integration:
     runs-on: ubuntu-latest
