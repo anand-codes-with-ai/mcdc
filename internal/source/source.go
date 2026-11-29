@@ -73,14 +73,22 @@ type Batch struct {
 	Token  bson.Raw // resume after this to continue past every event in Events
 }
 
-// Read collects up to max events. It returns when max is reached, when the
-// stream goes idle, or when wait has passed since the first event. An empty
-// batch still carries the latest token (the server's post-batch resume token),
-// which lets idle pipelines move their saved position forward.
-func Read(ctx context.Context, cs *mongo.ChangeStream, max int, wait time.Duration) (Batch, error) {
+// Limits bound one batch. A batch ends at whichever limit it reaches first,
+// or when the stream goes idle.
+type Limits struct {
+	Events int           // max events
+	Bytes  int           // max total BSON bytes, bounds memory and transaction size
+	Wait   time.Duration // max time since the first event
+}
+
+// Read collects one batch. An empty batch still carries the latest token (the
+// server's post-batch resume token), which lets idle pipelines move their
+// saved position forward.
+func Read(ctx context.Context, cs *mongo.ChangeStream, lim Limits) (Batch, error) {
 	var b Batch
 	var deadline time.Time
-	for len(b.Events) < max {
+	size := 0
+	for len(b.Events) < lim.Events && size < lim.Bytes {
 		if !cs.TryNext(ctx) {
 			if err := cs.Err(); err != nil {
 				return Batch{}, err
@@ -97,8 +105,9 @@ func Read(ctx context.Context, cs *mongo.ChangeStream, max int, wait time.Durati
 			break // idle: one empty getMore, which waited up to maxAwaitTime
 		}
 		b.Events = append(b.Events, append(bson.Raw(nil), cs.Current...))
+		size += len(cs.Current)
 		if deadline.IsZero() {
-			deadline = time.Now().Add(wait)
+			deadline = time.Now().Add(lim.Wait)
 		} else if time.Now().After(deadline) {
 			break
 		}

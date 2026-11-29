@@ -34,13 +34,19 @@ type env struct {
 
 func newEnv(t *testing.T, collections ...string) *env {
 	t.Helper()
+	return newEnvOn(t, []string{broker}, collections...)
+}
+
+// newEnvOn is newEnv against other Kafka brokers, such as a kfake cluster.
+func newEnvOn(t *testing.T, brokers []string, collections ...string) *env {
+	t.Helper()
 	name := fmt.Sprintf("%s-%d", strings.ToLower(t.Name()), time.Now().UnixNano())
 	mc, err := mongo.Connect(options.Client().ApplyURI(mongoURI))
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { mc.Disconnect(context.Background()) })
-	kc, err := kgo.NewClient(kgo.SeedBrokers(broker))
+	kc, err := kgo.NewClient(kgo.SeedBrokers(brokers...))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -49,7 +55,7 @@ func newEnv(t *testing.T, collections ...string) *env {
 	cfg := config.Pipeline{
 		ID:            name,
 		Mongo:         config.Mongo{URI: mongoURI, Database: "db" + fmt.Sprint(time.Now().UnixNano()), Collections: collections},
-		Kafka:         config.Kafka{Brokers: []string{broker}, TopicPrefix: name},
+		Kafka:         config.Kafka{Brokers: brokers, TopicPrefix: name},
 		Format:        "raw",
 		Images:        "auto",
 		OnHistoryLost: "fail",
@@ -121,8 +127,8 @@ func (e *env) consume(done func([]event) bool) []event {
 	for i, c := range e.cfg.Mongo.Collections {
 		topics[i] = e.topic(c)
 	}
-	cl, err := kgo.NewClient(kgo.SeedBrokers(broker), kgo.ConsumeTopics(topics...),
-		kgo.ConsumeResetOffset(kgo.NewOffset().AtStart()))
+	cl, err := kgo.NewClient(kgo.SeedBrokers(e.cfg.Kafka.Brokers...), kgo.ConsumeTopics(topics...),
+		kgo.ConsumeResetOffset(kgo.NewOffset().AtStart()), kgo.FetchIsolationLevel(kgo.ReadCommitted()), kgo.FetchMaxWait(200*time.Millisecond))
 	if err != nil {
 		e.t.Fatal(err)
 	}
@@ -155,8 +161,8 @@ func isProbe(ev event) bool { s, ok := ev.Key.ID.(string); return ok && strings.
 func (e *env) waitStreaming() {
 	e.t.Helper()
 	coll := e.db.Collection(e.cfg.Mongo.Collections[0])
-	cl, err := kgo.NewClient(kgo.SeedBrokers(broker), kgo.ConsumeTopics(e.topic(e.cfg.Mongo.Collections[0])),
-		kgo.ConsumeResetOffset(kgo.NewOffset().AtStart()))
+	cl, err := kgo.NewClient(kgo.SeedBrokers(e.cfg.Kafka.Brokers...), kgo.ConsumeTopics(e.topic(e.cfg.Mongo.Collections[0])),
+		kgo.ConsumeResetOffset(kgo.NewOffset().AtStart()), kgo.FetchIsolationLevel(kgo.ReadCommitted()), kgo.FetchMaxWait(200*time.Millisecond))
 	if err != nil {
 		e.t.Fatal(err)
 	}
@@ -319,5 +325,75 @@ func TestPipelineDatabaseDropIsFatal(t *testing.T) {
 	err := r.wait(t)
 	if _, ok := errors.AsType[*pipeline.Fatal](err); !ok || !strings.Contains(err.Error(), "invalidated") {
 		t.Fatalf("want fatal invalidate error, got %v", err)
+	}
+}
+
+// A zombie producer with the pipeline's transactional ID leaves a transaction
+// open. The pipeline must not hang behind it, the zombie's records must never
+// be visible to read_committed, and the zombie must be fenced.
+func TestPipelineFencesZombie(t *testing.T) {
+	e := newEnv(t, "a")
+	e.createTopics()
+	ctx := context.Background()
+	zombie, err := kgo.NewClient(kgo.SeedBrokers(broker), kgo.TransactionalID(pipeline.TransactionalID(e.cfg.ID)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer zombie.Close()
+	if err := zombie.BeginTransaction(); err != nil {
+		t.Fatal(err)
+	}
+	// Not JSON: consume fails the test if this record ever becomes visible.
+	if err := zombie.ProduceSync(ctx, &kgo.Record{Topic: e.topic("a"), Value: []byte("zombie")}).FirstErr(); err != nil {
+		t.Fatal(err)
+	}
+
+	r := e.start()
+	defer r.stop()
+	e.waitStreaming()
+	if _, err := e.db.Collection("a").InsertOne(ctx, bson.D{{Key: "_id", Value: 1}}); err != nil {
+		t.Fatal(err)
+	}
+	e.consume(func(evs []event) bool { return len(evs) >= 1 })
+
+	if err := zombie.EndTransaction(ctx, kgo.TryCommit); err == nil {
+		t.Fatal("zombie commit succeeded; want it fenced")
+	} else {
+		t.Logf("zombie commit failed as expected: %v", err)
+	}
+}
+
+// Two instances of one pipeline: the newer fences the older, which stops with
+// a fatal error instead of fighting over the transactional ID.
+func TestPipelineSecondInstanceFencesFirst(t *testing.T) {
+	e := newEnv(t, "a")
+	e.createTopics()
+	first := e.start()
+	defer first.stop()
+	e.waitStreaming()
+	second := e.start()
+	defer second.stop()
+
+	coll := e.db.Collection("a")
+	for i := int32(0); ; i++ {
+		select {
+		case <-first.done:
+			if _, ok := errors.AsType[*pipeline.Fatal](first.err); !ok || !strings.Contains(first.err.Error(), "fenced") {
+				t.Fatalf("first instance: want fatal fenced error, got %v", first.err)
+			}
+			select {
+			case <-second.done:
+				t.Fatalf("second instance stopped too: %v", second.err)
+			default:
+			}
+			return
+		case <-time.After(200 * time.Millisecond):
+		}
+		if i > 150 {
+			t.Fatal("first instance was not fenced")
+		}
+		if _, err := coll.InsertOne(context.Background(), bson.D{{Key: "_id", Value: i}}); err != nil {
+			t.Fatal(err)
+		}
 	}
 }

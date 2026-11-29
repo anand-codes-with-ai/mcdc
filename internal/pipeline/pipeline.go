@@ -1,8 +1,18 @@
-// Package pipeline runs one MongoDB to Kafka pipeline with at-least-once delivery.
+// Package pipeline runs one MongoDB to Kafka pipeline with exactly-once
+// delivery into Kafka, for consumers that read with isolation.level=read_committed.
 //
-// Loop: load the saved resume token, open the change stream after it, read a
-// batch, produce it and wait for every ack, then save the batch's token. A
-// crash between produce and save replays the batch: duplicates, never loss.
+// Each run of the pipeline:
+//  1. creates a transactional producer and commits a marker record. This
+//     fences any older producer with the same transactional ID (a zombie) and
+//     aborts its open transaction.
+//  2. reads the latest committed resume token from the offsets topic, up to
+//     the marker.
+//  3. opens the change stream after that token, and for each batch commits the
+//     data records and the batch's token in one Kafka transaction.
+//
+// Any Kafka error, including a commit whose outcome is unknown, ends the run.
+// The next run starts again at step 1, so the stream always restarts from
+// what Kafka actually committed, never from memory.
 package pipeline
 
 import (
@@ -17,6 +27,7 @@ import (
 	"github.com/twmb/franz-go/pkg/kadm"
 	"github.com/twmb/franz-go/pkg/kerr"
 	"github.com/twmb/franz-go/pkg/kgo"
+	"go.mongodb.org/mongo-driver/v2/bson"
 	"go.mongodb.org/mongo-driver/v2/mongo"
 	"go.mongodb.org/mongo-driver/v2/mongo/options"
 
@@ -28,15 +39,20 @@ import (
 
 // ponytail: fixed tuning values; move to config when someone needs to change them.
 const (
-	batchMaxEvents = 1000
+	// One transaction per batch. Under a burst, batches fill to these limits,
+	// which spreads the commit cost over many events. The byte limit bounds
+	// memory and keeps a commit well inside the 40s transaction timeout.
+	batchMaxEvents = 5000
+	batchMaxBytes  = 8 << 20 // BSON bytes; canonical JSON is up to about twice that
 	batchMaxWait   = 100 * time.Millisecond
 	heartbeat      = 10 * time.Second
+	progressEvery  = 30 * time.Second
 	// maxRecordBytes stays under franz-go's default ProducerBatchMaxBytes
 	// (1,000,012) and the common 1 MiB broker limit.
 	maxRecordBytes = 1_000_000
 	backoffMin     = time.Second
 	backoffMax     = 30 * time.Second
-	flushTimeout   = 30 * time.Second
+	commitTimeout  = 30 * time.Second
 )
 
 // Fatal marks errors that restarting cannot fix. Run returns them.
@@ -47,8 +63,12 @@ func (f *Fatal) Unwrap() error { return f.Err }
 
 func fatalf(format string, args ...any) error { return &Fatal{fmt.Errorf(format, args...)} }
 
+// TransactionalID is the Kafka transactional.id of a pipeline. Renaming a
+// pipeline therefore makes it a new pipeline with no saved offset.
+func TransactionalID(pipelineID string) string { return "mcdc-" + pipelineID }
+
 // Run runs the pipeline until ctx is done or a fatal error happens. Other
-// errors restart it from the saved offset with backoff.
+// errors restart it from the committed offset with backoff.
 func Run(ctx context.Context, cfg config.Pipeline, log *slog.Logger) error {
 	log = log.With("pipeline", cfg.ID)
 
@@ -58,13 +78,13 @@ func Run(ctx context.Context, cfg config.Pipeline, log *slog.Logger) error {
 	}
 	defer mc.Disconnect(context.WithoutCancel(ctx))
 
-	kc, err := kgo.NewClient(kgo.SeedBrokers(cfg.Kafka.Brokers...))
+	admin, err := kgo.NewClient(kgo.SeedBrokers(cfg.Kafka.Brokers...))
 	if err != nil {
 		return &Fatal{fmt.Errorf("kafka: %w", err)}
 	}
-	defer kc.Close()
+	defer admin.Close()
 
-	p := &pipeline{cfg: cfg, log: log, db: mc.Database(cfg.Mongo.Database), kc: kc, adm: kadm.NewClient(kc)}
+	p := &pipeline{cfg: cfg, log: log, db: mc.Database(cfg.Mongo.Database), adm: kadm.NewClient(admin)}
 	backoff := backoffMin
 	for {
 		progressed, err := p.runOnce(ctx)
@@ -77,7 +97,7 @@ func Run(ctx context.Context, cfg config.Pipeline, log *slog.Logger) error {
 		if progressed {
 			backoff = backoffMin
 		}
-		log.Warn("pipeline error, restarting from saved offset", "err", err, "backoff", backoff)
+		log.Warn("pipeline error, restarting from committed offset", "err", err, "backoff", backoff)
 		select {
 		case <-ctx.Done():
 			return nil
@@ -91,7 +111,6 @@ type pipeline struct {
 	cfg config.Pipeline
 	log *slog.Logger
 	db  *mongo.Database
-	kc  *kgo.Client
 	adm *kadm.Client
 }
 
@@ -122,8 +141,8 @@ func (p *pipeline) checkTopics(ctx context.Context) error {
 	return nil
 }
 
-// runOnce runs from the saved offset until an error. progressed reports
-// whether at least one batch or heartbeat was saved.
+// runOnce runs from the committed offset until an error. progressed reports
+// whether at least one transaction was committed after the startup marker.
 func (p *pipeline) runOnce(ctx context.Context) (progressed bool, err error) {
 	if err := offsets.EnsureTopic(ctx, p.adm); err != nil {
 		return false, err
@@ -131,27 +150,62 @@ func (p *pipeline) runOnce(ctx context.Context) (progressed bool, err error) {
 	if err := p.checkTopics(ctx); err != nil {
 		return false, err
 	}
-	token, err := offsets.Load(ctx, p.adm, p.cfg.Kafka.Brokers, p.cfg.ID)
+
+	// A new producer for every run: its InitProducerID bumps the epoch, which
+	// fences older producers and aborts any transaction left open by a
+	// crashed or failed run. Abort errors on the old producer don't matter.
+	kc, err := kgo.NewClient(
+		kgo.SeedBrokers(p.cfg.Kafka.Brokers...),
+		kgo.TransactionalID(TransactionalID(p.cfg.ID)),
+		// ProduceSync hands over a whole batch at once, so lingering only
+		// adds latency to every transaction (franz-go defaults to 10ms).
+		kgo.ProducerLinger(0),
+	)
+	if err != nil {
+		return false, &Fatal{fmt.Errorf("kafka: %w", err)}
+	}
+	defer kc.Close()
+
+	marker := offsets.Marker(p.cfg.ID, time.Now())
+	if err := p.commit(ctx, kc, []*kgo.Record{marker}); err != nil {
+		return false, fmt.Errorf("startup transaction: %w", err)
+	}
+	token, err := offsets.Load(ctx, p.cfg.Kafka.Brokers, p.cfg.ID, marker.Offset)
 	if err != nil {
 		return false, err
 	}
+
 	images, err := source.Images(ctx, p.db, p.cfg.Mongo.Collections, p.cfg.Images)
 	if err != nil {
 		return false, err
 	}
 	if token == nil {
-		p.log.Warn("no saved offset: starting from now (initial snapshot is not implemented yet)")
+		p.log.Warn("no committed offset: starting from now (initial snapshot is not implemented yet)")
 	}
 	cs, err := source.Open(ctx, p.db, p.cfg.Mongo.Collections, images, token, batchMaxWait)
 	if err != nil {
 		return false, p.classify(err)
 	}
 	defer cs.Close(context.WithoutCancel(ctx))
-	p.log.Info("streaming", "images", images, "resumed", token != nil)
+	p.log.Info("streaming", "images", images, "resumed", token != nil, "transactional_id", TransactionalID(p.cfg.ID))
+
+	// Read ahead: the next batch is read from Mongo while the current one is
+	// encoded and committed, so a burst is not limited by the sum of both.
+	// If a commit fails, the batch read ahead is discarded with the rest of
+	// the run; the next run restarts from what Kafka committed.
+	batches := make(chan readResult, 1)
+	rctx, stopReading := context.WithCancel(ctx)
+	defer func() {
+		stopReading()
+		for range batches { // wait for the reader to stop using cs
+		}
+	}()
+	go readBatches(rctx, cs, batches)
 
 	saved, savedAt := token, time.Now()
-	for {
-		b, err := source.Read(ctx, cs, batchMaxEvents, batchMaxWait)
+	prog := progress{since: time.Now()}
+	for r := range batches {
+		b, err := r.batch, r.err
 		if err != nil {
 			return progressed, p.classify(err)
 		}
@@ -162,21 +216,85 @@ func (p *pipeline) runOnce(ctx context.Context) (progressed bool, err error) {
 		if err != nil {
 			return progressed, err
 		}
-		// Finish the batch even during shutdown: fewer duplicates on restart.
-		fctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), flushTimeout)
-		err = p.produce(fctx, recs)
+		// Finish the batch even during shutdown: an aborted batch is replayed
+		// on restart, so this only saves work.
+		cctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), commitTimeout)
+		err = p.commit(cctx, kc, recs)
 		cancel()
 		if err != nil {
 			return progressed, err
 		}
 		saved, savedAt, progressed = b.Token, time.Now(), true
+		prog.add(p.log, b.Events)
 		if ctx.Err() != nil {
 			return progressed, ctx.Err()
 		}
 	}
+	return progressed, ctx.Err()
 }
 
-// records encodes a batch and appends the offsets record last.
+type readResult struct {
+	batch source.Batch
+	err   error
+}
+
+// readBatches reads batches into out until an error or ctx is done, then
+// closes out. It is the only user of cs while it runs.
+func readBatches(ctx context.Context, cs *mongo.ChangeStream, out chan<- readResult) {
+	defer close(out)
+	lim := source.Limits{Events: batchMaxEvents, Bytes: batchMaxBytes, Wait: batchMaxWait}
+	for {
+		b, err := source.Read(ctx, cs, lim)
+		select {
+		case out <- readResult{b, err}:
+		case <-ctx.Done():
+			return
+		}
+		if err != nil {
+			return
+		}
+	}
+}
+
+// commit produces recs in one transaction and commits it. On any error it
+// aborts on a best-effort basis and returns the error; the caller then
+// discards the producer.
+func (p *pipeline) commit(ctx context.Context, kc *kgo.Client, recs []*kgo.Record) error {
+	if err := kc.BeginTransaction(); err != nil {
+		return kafkaErr("begin transaction", err)
+	}
+	// ProduceSync waits for every record, so all are flushed before the
+	// commit (EndTransaction does not flush).
+	if err := kc.ProduceSync(ctx, recs...).FirstErr(); err != nil {
+		abort(ctx, kc)
+		return kafkaErr("produce", err)
+	}
+	if err := kc.EndTransaction(ctx, kgo.TryCommit); err != nil {
+		// The outcome may be unknown. That is safe: the next run fences this
+		// producer and reads what was actually committed.
+		abort(ctx, kc)
+		return kafkaErr("commit", err)
+	}
+	return nil
+}
+
+func abort(ctx context.Context, kc *kgo.Client) {
+	_ = kc.AbortBufferedRecords(ctx)
+	_ = kc.EndTransaction(ctx, kgo.TryAbort)
+}
+
+func kafkaErr(op string, err error) error {
+	switch {
+	case errors.Is(err, kerr.MessageTooLarge):
+		return &Fatal{fmt.Errorf("%s: %w", op, err)}
+	case errors.Is(err, kerr.ProducerFenced), errors.Is(err, kerr.InvalidProducerEpoch):
+		return &Fatal{fmt.Errorf("%s: fenced by a newer producer with the same transactional ID; "+
+			"is another mcdc running this pipeline? %w", op, err)}
+	}
+	return fmt.Errorf("%s: %w", op, err)
+}
+
+// records encodes a batch and appends the batch's offsets record.
 func (p *pipeline) records(b source.Batch) ([]*kgo.Record, error) {
 	recs := make([]*kgo.Record, 0, len(b.Events)+1)
 	for _, ev := range b.Events {
@@ -205,26 +323,33 @@ func (p *pipeline) records(b source.Batch) ([]*kgo.Record, error) {
 	return append(recs, off), nil
 }
 
-// produce sends the data records, waits for every ack, and only then sends
-// the offsets record. The offset never gets ahead of the data.
-func (p *pipeline) produce(ctx context.Context, recs []*kgo.Record) error {
-	data, off := recs[:len(recs)-1], recs[len(recs)-1]
-	if err := p.kc.ProduceSync(ctx, data...).FirstErr(); err != nil {
-		if errors.Is(err, kerr.MessageTooLarge) {
-			return &Fatal{fmt.Errorf("produce: %w", err)}
-		}
-		return fmt.Errorf("produce: %w", err)
-	}
-	if err := p.kc.ProduceSync(ctx, off).FirstErr(); err != nil {
-		return fmt.Errorf("save offset: %w", err)
-	}
-	return nil
-}
-
 func (p *pipeline) classify(err error) error {
 	if source.IsHistoryLost(err) {
-		return &Fatal{fmt.Errorf("saved resume token is no longer in the oplog (ChangeStreamHistoryLost); "+
+		return &Fatal{fmt.Errorf("committed resume token is no longer in the oplog (ChangeStreamHistoryLost); "+
 			"delete the offset for pipeline %q to restart from now, or re-snapshot: %w", p.cfg.ID, err)}
 	}
 	return err
+}
+
+// progress logs throughput and lag every progressEvery. Lag is the age of the
+// last committed event, so it grows when mcdc falls behind a burst.
+type progress struct {
+	since  time.Time
+	events int
+}
+
+func (pr *progress) add(log *slog.Logger, evs []bson.Raw) {
+	pr.events += len(evs)
+	elapsed := time.Since(pr.since)
+	if elapsed < progressEvery {
+		return
+	}
+	attrs := []any{"events", pr.events, "events_per_sec", int(float64(pr.events) / elapsed.Seconds())}
+	if len(evs) > 0 {
+		if t, _, ok := evs[len(evs)-1].Lookup("clusterTime").TimestampOK(); ok {
+			attrs = append(attrs, "lag", time.Since(time.Unix(int64(t), 0)).Round(time.Second))
+		}
+	}
+	log.Info("progress", attrs...)
+	*pr = progress{since: time.Now()}
 }
