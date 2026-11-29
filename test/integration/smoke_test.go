@@ -7,6 +7,7 @@
 package integration
 
 import (
+	"bytes"
 	"cmp"
 	"context"
 	"fmt"
@@ -20,6 +21,8 @@ import (
 	"go.mongodb.org/mongo-driver/v2/bson"
 	"go.mongodb.org/mongo-driver/v2/mongo"
 	"go.mongodb.org/mongo-driver/v2/mongo/options"
+
+	"github.com/anand-codes-with-ai/mcdc/internal/source"
 )
 
 // Override with MCDC_MONGO_URI when the compose stack runs on another port.
@@ -152,4 +155,46 @@ func TestKafkaTransactionReadCommitted(t *testing.T) {
 	if want := []string{"one", "two"}; !slices.Equal(got, want) {
 		t.Fatalf("read_committed got %v, want %v", got, want)
 	}
+}
+
+// An idle stream still moves its resume token forward (the server's
+// post-batch resume token), which is what heartbeat offsets rely on.
+func TestIdleStreamTokenAdvances(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	client, err := mongo.Connect(options.Client().ApplyURI(mongoURI))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Disconnect(ctx)
+	db := client.Database("mcdc_smoke")
+	watched := fmt.Sprintf("w%d", time.Now().UnixNano())
+
+	cs, err := source.Open(ctx, db, []string{watched}, "update_lookup", nil, 100*time.Millisecond)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cs.Close(ctx)
+	first, err := source.Read(ctx, cs, 10, 100*time.Millisecond)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Writes to an unwatched collection advance the oplog but are filtered out.
+	if _, err := db.Collection(watched+"-other").InsertOne(ctx, bson.D{}); err != nil {
+		t.Fatal(err)
+	}
+	for range 50 {
+		b, err := source.Read(ctx, cs, 10, 100*time.Millisecond)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(b.Events) != 0 {
+			t.Fatalf("got %d events from an unwatched collection", len(b.Events))
+		}
+		if b.Token != nil && !bytes.Equal(b.Token, first.Token) {
+			return
+		}
+	}
+	t.Fatal("resume token did not advance on an idle stream")
 }
