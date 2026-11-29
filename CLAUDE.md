@@ -87,9 +87,17 @@ docs, MongoDB manual (change streams).
   pinned Debezium run against the same MongoDB, never hand-written.
 
 ### Kafka transactions (franz-go)
-- Startup order: force InitProducerID first (fences zombies, aborts their open
-  txn), THEN read `__mcdc_offsets` up to the last stable offset
-  (`kadm.ListCommittedOffsets`) with `FetchIsolationLevel(kgo.ReadCommitted())`.
+- Startup order: new transactional client per run, commit a marker record
+  (`<id>#start`) in a transaction (InitProducerID fences zombies and aborts
+  their open txn), THEN read `__mcdc_offsets` with read_committed until the
+  marker's offset. Do NOT stop at the last stable offset: read_committed never
+  returns aborted records or txn markers, so a log ending in them hangs.
+- Fencing shows up as `ProducerFenced` or `InvalidProducerEpoch` (a zombie's
+  late commit gets the latter). Both are fatal.
+- `ProducerLinger(0)`: ProduceSync hands over the whole batch; the 10ms
+  default linger only delays every transaction and shrinks the kill window.
+- read_committed fetches can wait the full `FetchMaxWait` (franz-go default
+  5s) on Redpanda before seeing a commit; use short waits in tests/loaders.
 - `EndTransaction` does not flush: `Flush` before it.
 - Any failed or uncertain `EndTransaction`: retry with `TryAbort`, drop the
   in-memory resume token, re-read offsets from Kafka, reopen the change stream.
