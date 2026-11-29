@@ -1,0 +1,39 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version: stable
+      - run: go vet ./... && go vet -tags integration ./...
+      - run: go test -race ./...
+      - run: CGO_ENABLED=0 go build -o mcdc ./cmd/mcdc && ./mcdc -config mcdc.example.yaml
+
+  integration:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        mongo: ["7.0", "8.0", "9.0"]
+    env:
+      MONGO_VERSION: ${{ matrix.mongo }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version: stable
+      - run: docker compose -f deploy/docker-compose.yml up -d --wait
+      - run: go test -race -tags integration -v ./test/integration/
+      - if: failure()
+        run: docker compose -f deploy/docker-compose.yml logs
