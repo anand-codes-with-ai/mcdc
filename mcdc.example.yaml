@@ -1,0 +1,21 @@
+# Example mcdc configuration. Works against deploy/docker-compose.yml.
+pipelines:
+  - id: shop-orders          # stable: used as Kafka transactional.id and offsets key
+    mongo:
+      uri: "mongodb://localhost:27017/?replicaSet=rs0"
+      database: shop
+      collections: [orders, customers]
+    kafka:
+      brokers: ["localhost:19092"]
+      topic_prefix: shop       # topics: <topic_prefix>.<database>.<collection>
+    format: debezium           # debezium | raw
+    debezium:
+      schemas: true            # wrap events in {schema, payload}
+      tombstones: true         # null-value record after each delete
+    images: auto               # auto | pre_post | update_lookup
+    on_history_lost: fail      # fail | resnapshot
+    on_oversize: fail          # fail | dlq
+    # dlq_topic: shop.dlq      # required when on_oversize is dlq
+
+http:
+  addr: ":9090"                # /metrics and /healthz

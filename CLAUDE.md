@@ -1,0 +1,164 @@
+# mcdc — Lightweight MongoDB -> Kafka/Redpanda CDC (single Go binary)
+
+## What this is
+An open-source (Apache-2.0) single static binary that streams MongoDB change
+streams into Kafka or Redpanda, with exactly-once delivery into Kafka and a
+Debezium-compatible event envelope.
+
+## Positioning (keep README honest)
+- Debezium / MongoDB Kafka Connector: require a Kafka Connect (JVM) cluster.
+- Redpanda Connect `mongodb_cdc`: single Go binary, but CDC inputs require a paid
+  Enterprise license when self-managed; checkpoints via an external cache (e.g. Redis).
+- Conduit Mongo connector: requires the Conduit platform; negligible adoption.
+- mcdc: free, one binary, one YAML file, exactly-once into Kafka, drop-in for
+  Debezium consumers.
+
+## Core design
+
+### Event flow
+```
+MongoDB change stream --> mcdc --> data topic(s)
+        ^                   |
+        +-- resume token ---+--> offsets topic (compacted), same Kafka transaction
+```
+
+### Exactly-once into Kafka (headline feature)
+- Each pipeline has a stable `transactional.id` (zombie fencing).
+- Loop: read a batch of change events -> begin txn -> produce events -> produce
+  offset record {pipeline_id: resume_token} to compacted `__mcdc_offsets` ->
+  commit txn.
+- On start: read latest offset record for pipeline_id from `__mcdc_offsets`
+  (read_committed) and resume the change stream with `startAfter`.
+- Guarantee scope: exactly-once INTO Kafka for consumers using
+  `isolation.level=read_committed`. Document this precisely — no overclaiming.
+
+### Initial snapshot -> stream handover
+- Record cluster time T, snapshot collection(s), then open change stream at
+  `startAtOperationTime = T`.
+- Overlap can produce duplicate events for docs changed during snapshot; events
+  are keyed by `_id` so downstream upserts are idempotent. Evaluate whether we can
+  do better and propose; document whatever guarantee we actually give.
+- Snapshot events use op = "r" (read), Debezium-style.
+
+### Ordering & partitioning
+- Kafka message key = document `_id` -> per-document ordering.
+
+### Failure handling
+- `ChangeStreamHistoryLost` (resume token fell off the oplog) -> configurable:
+  fail loudly (default) or auto re-snapshot.
+- Kafka unavailable -> back off, never advance resume token without commit.
+- Messages over broker max size -> configurable: fail or route to DLQ topic.
+
+### Event format
+- Debezium MongoDB-compatible envelope (op, before/after, source block, ts_ms).
+  VERIFY the exact Debezium MongoDB change-stream event format against Debezium
+  docs before implementing — do not guess field names.
+- Also a "raw" mode emitting the change stream document as Extended JSON.
+
+## MVP scope (v0.1)
+- Replica sets (MongoDB 6.0+, needed for pre/post images); one or more collections.
+  CI matrix: 7.0, 8.0, 9.0 (supported lines as of 2026-11; 6.0 is EOL since
+  2025-07-31, kept as floor because it is still widely deployed)
+- Debezium-compatible JSON + raw mode
+- Pre/post images if collection has `changeStreamPreAndPostImages` enabled,
+  else `fullDocument: updateLookup` (configurable)
+- Single YAML config, Prometheus `/metrics`, `/healthz`
+
+## Verified design decisions (checked against official docs, 2026-11-29)
+Sources: Debezium 3.7 MongoDB connector docs, franz-go kgo v1.22.3 / kadm v1.20.0
+docs, MongoDB manual (change streams).
+
+### Debezium envelope
+- Key: `{"id": "<_id as Extended JSON strict string>"}` (int 1234 -> `"1234"`,
+  string -> `"\"1234\""`, ObjectId -> `"{\"$oid\" : \"...\"}"`).
+- Value payload: `op` (c/u/d/r), `ts_ms`/`ts_us`/`ts_ns` (processing time),
+  `before`/`after` as JSON *strings*, `updateDescription` {updatedFields (string),
+  removedFields, truncatedArrays} on updates, `source` {version, connector,
+  name, ts_ms/ts_us/ts_ns (change time), snapshot, db, rs, collection, ord,
+  lsid, txnNumber}.
+- Default `json.serialization.mode=legacy`: documents as Extended JSON v1 strict,
+  `updatedFields` as v2 relaxed.
+- Tombstone (same key, null value) after each delete, on by default.
+- Optional `{schema, payload}` wrapper (Kafka Connect JsonConverter style),
+  configurable, default on.
+- Topic naming: `<prefix>.<db>.<collection>`.
+- Debezium docs are internally inconsistent (old vs new capture.mode options,
+  duplicate `ts_ms` in examples). Golden files MUST be captured from a real,
+  pinned Debezium run against the same MongoDB, never hand-written.
+
+### Kafka transactions (franz-go)
+- Startup order: force InitProducerID first (fences zombies, aborts their open
+  txn), THEN read `__mcdc_offsets` up to the last stable offset
+  (`kadm.ListCommittedOffsets`) with `FetchIsolationLevel(kgo.ReadCommitted())`.
+- `EndTransaction` does not flush: `Flush` before it.
+- Any failed or uncertain `EndTransaction`: retry with `TryAbort`, drop the
+  in-memory resume token, re-read offsets from Kafka, reopen the change stream.
+  The offsets topic is the only source of truth.
+- Default `TransactionTimeout` is 40s, counted from the first produced record.
+  Bound batches by count, bytes and time well under it.
+- Check record size before producing: an oversize record inside a txn fails
+  the whole txn. Route to DLQ or fail before produce.
+- `__mcdc_offsets`: compacted, single partition, key = pipeline_id.
+
+### Change streams
+- `startAfter` and `resumeAfter` behave the same except `startAfter` can resume
+  after an invalidate event. Use `startAfter`. Both need the token in the oplog.
+- One database-level change stream per pipeline, `$match` on `ns` for the
+  configured collections: one resume token per pipeline, and a collection drop
+  does not invalidate the stream.
+- Heartbeat: periodically commit the post-batch resume token so idle pipelines
+  do not fall off the oplog (Debezium has `heartbeat.interval.ms` for this).
+  Verify Go driver v2 `ChangeStream.ResumeToken()` behavior on empty batches.
+- `updateLookup` returns the current document, not the state at change time.
+  Document this.
+
+## Explicit non-goals for v0.1
+- Sharded clusters
+- Avro / Schema Registry (later)
+- Sinks other than Kafka-protocol brokers
+- Any UI
+
+## Tech
+- Latest stable Go, `CGO_ENABLED=0` static builds
+- Official MongoDB Go driver (v2)
+- franz-go (kgo) for Kafka — pure Go, supports transactions
+- prometheus/client_golang
+- goreleaser + Docker image (later milestone)
+
+## Suggested layout (propose changes if you disagree)
+```
+cmd/mcdc/              main
+internal/config/       YAML config + validation
+internal/source/       change stream reader, snapshotter
+internal/offsets/      offsets topic read/write
+internal/sink/         transactional Kafka producer
+internal/envelope/     debezium + raw encoders
+internal/metrics/
+deploy/                docker-compose: Mongo replica set + Redpanda
+test/chaos/            crash/restart correctness tests
+```
+
+## Testing strategy (correctness is the product)
+- Unit tests for envelope encoding against golden Debezium-format events.
+- Integration via docker-compose (Mongo replica set + Redpanda).
+- CHAOS TEST (headline of README): run a writer producing N known mutations,
+  `kill -9` mcdc at random points repeatedly, restart, then verify with a
+  read_committed consumer: every mutation present exactly once, per-_id order
+  preserved. Publish these results.
+- Test ChangeStreamHistoryLost by shrinking oplog in test env.
+
+## Milestones
+1. Skeleton, CI, docker-compose (Mongo RS + Redpanda), config loading
+2. Change stream -> Kafka, at-least-once, raw mode
+3. Transactional producer + offsets topic -> exactly-once; chaos test harness
+4. Snapshot + handover, Debezium envelope
+5. Metrics, failure modes, README with chaos-test results, goreleaser, v0.1.0
+
+## Working rules for Claude
+- ALWAYS propose a plan and wait for my explicit approval before writing code.
+- One milestone at a time; small, reviewable commits.
+- Tests alongside code; run them before declaring done.
+- Never `git push` — I review every diff and push myself.
+- Verify MongoDB/Kafka/Debezium behavior against official docs when uncertain;
+  never assume transaction or change-stream semantics.
+- Be direct; flag bad design choices, including mine.
