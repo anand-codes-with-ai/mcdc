@@ -180,6 +180,11 @@ func (p *pipeline) runOnce(ctx context.Context) (progressed bool, err error) {
 func (p *pipeline) records(b source.Batch) ([]*kgo.Record, error) {
 	recs := make([]*kgo.Record, 0, len(b.Events)+1)
 	for _, ev := range b.Events {
+		// A database-level stream is invalidated only when the database is
+		// dropped or renamed. Restarting would hit the same event again.
+		if op, _ := ev.Lookup("operationType").StringValueOK(); op == "invalidate" {
+			return nil, fatalf("change stream invalidated: database %q was dropped or renamed", p.cfg.Mongo.Database)
+		}
 		coll, _ := ev.Lookup("ns", "coll").StringValueOK()
 		if !slices.Contains(p.cfg.Mongo.Collections, coll) {
 			return nil, fmt.Errorf("event for unexpected collection %q", coll)

@@ -304,3 +304,20 @@ func TestPipelineMissingTopicIsFatal(t *testing.T) {
 		t.Fatalf("want fatal missing topic error, got %v", err)
 	}
 }
+
+// Dropping the database invalidates the stream; the pipeline stops instead of
+// restarting into the same invalidate event forever.
+func TestPipelineDatabaseDropIsFatal(t *testing.T) {
+	e := newEnv(t, "a")
+	e.createTopics()
+	r := e.start()
+	defer r.stop()
+	e.waitStreaming()
+	if err := e.db.Drop(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	err := r.wait(t)
+	if _, ok := errors.AsType[*pipeline.Fatal](err); !ok || !strings.Contains(err.Error(), "invalidated") {
+		t.Fatalf("want fatal invalidate error, got %v", err)
+	}
+}

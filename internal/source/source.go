@@ -40,12 +40,18 @@ func Images(ctx context.Context, db *mongo.Database, collections []string, image
 }
 
 // Open starts one database-level change stream for the given collections,
-// filtered to document changes. With a nil token it starts from now.
+// filtered to document changes plus invalidate. With a nil token it starts
+// from now.
 func Open(ctx context.Context, db *mongo.Database, collections []string, images string, token bson.Raw, maxAwait time.Duration) (*mongo.ChangeStream, error) {
-	pipeline := mongo.Pipeline{{{Key: "$match", Value: bson.D{
-		{Key: "ns.coll", Value: bson.D{{Key: "$in", Value: collections}}},
-		{Key: "operationType", Value: bson.D{{Key: "$in", Value: bson.A{"insert", "update", "replace", "delete"}}}},
-	}}}}
+	// invalidate must pass the filter: if $match drops it, the server just
+	// closes the cursor and the caller cannot tell why.
+	pipeline := mongo.Pipeline{{{Key: "$match", Value: bson.D{{Key: "$or", Value: bson.A{
+		bson.D{
+			{Key: "ns.coll", Value: bson.D{{Key: "$in", Value: collections}}},
+			{Key: "operationType", Value: bson.D{{Key: "$in", Value: bson.A{"insert", "update", "replace", "delete"}}}},
+		},
+		bson.D{{Key: "operationType", Value: "invalidate"}},
+	}}}}}}
 	opts := options.ChangeStream().SetMaxAwaitTime(maxAwait)
 	switch images {
 	case "pre_post":
@@ -80,6 +86,12 @@ func Read(ctx context.Context, cs *mongo.ChangeStream, max int, wait time.Durati
 				return Batch{}, err
 			}
 			if cs.ID() == 0 {
+				// Closed by the server, e.g. right after an invalidate event.
+				// Return what was read so the caller sees that event; the
+				// next Read reports the close.
+				if len(b.Events) > 0 {
+					break
+				}
 				return Batch{}, errors.New("change stream closed by the server")
 			}
 			break // idle: one empty getMore, which waited up to maxAwaitTime
