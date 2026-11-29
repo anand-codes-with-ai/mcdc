@@ -1,0 +1,53 @@
+# Local dev / integration stack: single-node MongoDB replica set + single Redpanda broker.
+#   docker compose -f deploy/docker-compose.yml up -d --wait
+# MONGO_VERSION selects the MongoDB line (CI runs 7.0, 8.0, 9.0).
+# MONGO_PORT (default 27017) moves MongoDB off a port already in use; mongod
+# listens on the same port inside and outside the container so the replica
+# set member address localhost:<port> works from the host. Set
+# MCDC_MONGO_URI=mongodb://localhost:<port>/?replicaSet=rs0 for the tests.
+# MongoDB 8.0+ refuses to start on Linux kernels 6.19.0 through 7.0.13
+# (SERVER-121912). Docker Desktop's VM kernel may be in that range; check with
+# `docker info --format '{{.KernelVersion}}'` and use MONGO_VERSION=7.0 or
+# update Docker Desktop.
+name: mcdc
+
+services:
+  mongo:
+    image: mongo:${MONGO_VERSION:-8.0}
+    command: ["--replSet", "rs0", "--bind_ip_all", "--port", "${MONGO_PORT:-27017}"]
+    ports: ["${MONGO_PORT:-27017}:${MONGO_PORT:-27017}"]
+    environment:
+      MONGO_PORT: ${MONGO_PORT:-27017}
+    healthcheck:
+      # Initiates the replica set on first run, then stays unhealthy until this
+      # node is a writable primary. The member host is localhost:<port> so
+      # drivers on the host machine can connect with ?replicaSet=rs0.
+      # $$ escapes compose interpolation; the container shell expands MONGO_PORT.
+      test:
+        - CMD-SHELL
+        - >-
+          mongosh --quiet --port $$MONGO_PORT --eval
+          "try { rs.status() } catch (e) { rs.initiate({_id: 'rs0', members: [{_id: 0, host: 'localhost:$$MONGO_PORT'}]}) }
+          quit(db.hello().isWritablePrimary ? 0 : 1)"
+      interval: 2s
+      timeout: 10s
+      retries: 30
+      start_period: 5s
+
+  redpanda:
+    image: docker.redpanda.com/redpandadata/redpanda:v26.3.1
+    command:
+      - redpanda
+      - start
+      - --mode dev-container
+      - --smp 1
+      - --memory 1G
+      - --kafka-addr internal://0.0.0.0:9092,external://0.0.0.0:19092
+      - --advertise-kafka-addr internal://redpanda:9092,external://localhost:19092
+    ports: ["19092:19092"]
+    healthcheck:
+      test: ["CMD-SHELL", "rpk cluster health | grep -E 'Healthy:.+true'"]
+      interval: 2s
+      timeout: 10s
+      retries: 30
+      start_period: 5s
