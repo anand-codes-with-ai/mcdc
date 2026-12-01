@@ -84,3 +84,17 @@ func TestRawWithoutDocumentKey(t *testing.T) {
 		t.Fatal("want error for event without documentKey")
 	}
 }
+
+func TestRawRead(t *testing.T) {
+	key, val, err := RawRead("shop", "orders", event(t, bson.D{{Key: "_id", Value: int64(9)}, {Key: "qty", Value: int32(1)}}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := `{"_id":{"$numberLong":"9"}}`; string(key) != want {
+		t.Errorf("key %s, want %s", key, want)
+	}
+	want := `{"operationType":"read","ns":{"db":"shop","coll":"orders"},"documentKey":{"_id":{"$numberLong":"9"}},"fullDocument":{"_id":{"$numberLong":"9"},"qty":{"$numberInt":"1"}}}`
+	if string(val) != want {
+		t.Errorf("value\n got %s\nwant %s", val, want)
+	}
+}

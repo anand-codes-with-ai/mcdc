@@ -30,6 +30,7 @@ type Pipeline struct {
 	Format        string   `yaml:"format"`          // debezium | raw
 	Debezium      Debezium `yaml:"debezium"`        // used when Format is debezium
 	Images        string   `yaml:"images"`          // auto | pre_post | update_lookup
+	Snapshot      string   `yaml:"snapshot"`        // initial | never
 	OnHistoryLost string   `yaml:"on_history_lost"` // fail | resnapshot
 	OnOversize    string   `yaml:"on_oversize"`     // fail | dlq
 	DLQTopic      string   `yaml:"dlq_topic"`
@@ -86,6 +87,7 @@ func (c *Config) setDefaults() {
 		p := &c.Pipelines[i]
 		p.Format = orDefault(p.Format, "debezium")
 		p.Images = orDefault(p.Images, "auto")
+		p.Snapshot = orDefault(p.Snapshot, "initial")
 		p.OnHistoryLost = orDefault(p.OnHistoryLost, "fail")
 		p.OnOversize = orDefault(p.OnOversize, "fail")
 		if p.Debezium.Schemas == nil {
@@ -146,7 +148,11 @@ func (c *Config) Validate() error {
 
 		oneOf(bad, at+".format", p.Format, "debezium", "raw")
 		oneOf(bad, at+".images", p.Images, "auto", "pre_post", "update_lookup")
+		oneOf(bad, at+".snapshot", p.Snapshot, "initial", "never")
 		oneOf(bad, at+".on_history_lost", p.OnHistoryLost, "fail", "resnapshot")
+		if p.OnHistoryLost == "resnapshot" && p.Snapshot == "never" {
+			bad(at+".on_history_lost", "resnapshot needs snapshot: initial")
+		}
 		oneOf(bad, at+".on_oversize", p.OnOversize, "fail", "dlq")
 		if p.OnOversize == "dlq" && p.DLQTopic == "" {
 			bad(at+".dlq_topic", "required when on_oversize is dlq")
