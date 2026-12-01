@@ -123,6 +123,29 @@ The change stream event as canonical Extended JSON, keyed by
   `fetch.max.wait` (default 500 ms in the Java client, 5 s in franz-go) before
   it sees a commit. Lower it for latency-sensitive consumers.
 
+## Monitoring
+
+mcdc serves Prometheus metrics at `/metrics` and a health check at `/healthz`
+on `http.addr` (default `:9090`).
+
+| Metric | Meaning |
+|---|---|
+| `mcdc_lag_seconds` | Age of the last committed change event; 0 when caught up. Alert well before it nears your oplog window. |
+| `mcdc_events_total{collection,op}` | Events committed to Kafka (`op`: insert, update, replace, delete, read) |
+| `mcdc_transactions_total{result}` | Kafka transactions, `committed` or `failed` |
+| `mcdc_commit_duration_seconds` | Produce and commit time per transaction |
+| `mcdc_batch_events` | Change events per batch |
+| `mcdc_last_commit_timestamp_seconds` | Time of the last commit, including idle heartbeats |
+| `mcdc_snapshot_in_progress`, `mcdc_snapshot_documents_total{collection}` | Initial snapshot progress |
+| `mcdc_restarts_total` | Restarts after errors |
+
+Every metric has a `pipeline` label. Go runtime and process metrics are
+included.
+
+`/healthz` returns 200 while every pipeline has committed in the last 2
+minutes (idle pipelines commit a heartbeat every 10 s), else 503, with a JSON
+body listing each pipeline.
+
 ## Development
 
 ```sh
