@@ -123,6 +123,26 @@ The change stream event as canonical Extended JSON, keyed by
   `fetch.max.wait` (default 500 ms in the Java client, 5 s in franz-go) before
   it sees a commit. Lower it for latency-sensitive consumers.
 
+## Failure handling
+
+| Failure | What mcdc does | Tested by |
+|---|---|---|
+| mcdc crashes (`kill -9`) | Restarts from the last committed batch; aborted batches are replayed | `TestChaosKill9`, `TestChaosKillDuringSnapshot` |
+| Kafka unavailable | Retries with backoff (1 s to 30 s); nothing advances without a commit | `TestKafkaOutage` (Redpanda paused 40 s) |
+| MongoDB unavailable | The driver waits or mcdc restarts from the committed offset | `TestMongoOutage` (MongoDB paused 20 s) |
+| A commit fails or its outcome is unknown | Aborts, then restarts from what Kafka committed | `TestPipelineFailedCommitsAreReplayedOnce` |
+| Event larger than `kafka.max_record_bytes` | `on_oversize: fail` (default) stops mcdc; `dlq` writes a small record to `dlq_topic` instead, in the same transaction | `TestOversizeGoesToDLQ` |
+| Resume point gone from the oplog | `on_history_lost: fail` (default) stops mcdc; `resnapshot` snapshots again | `TestHistoryLost` (real oplog rollover) |
+| Database dropped or renamed | Stops mcdc | `TestPipelineDatabaseDropIsFatal` |
+| A second mcdc runs the same pipeline | The newer one fences the older, which stops | `TestPipelineSecondInstanceFencesFirst` |
+
+**Record size.** Set `kafka.max_record_bytes` to your broker's (or topic's)
+max message size; the default is 1,000,000. mcdc keeps 256 bytes of it for
+Kafka's framing. With `on_oversize: dlq`, the DLQ record holds the pipeline,
+database, collection, operation, key, cluster time and size, not the
+document (that is what did not fit). The DLQ topic must exist. Oversize
+events count in `mcdc_dlq_records_total`.
+
 ## Monitoring
 
 mcdc serves Prometheus metrics at `/metrics` and a health check at `/healthz`
@@ -138,6 +158,7 @@ on `http.addr` (default `:9090`).
 | `mcdc_last_commit_timestamp_seconds` | Time of the last commit, including idle heartbeats |
 | `mcdc_snapshot_in_progress`, `mcdc_snapshot_documents_total{collection}` | Initial snapshot progress |
 | `mcdc_restarts_total` | Restarts after errors |
+| `mcdc_dlq_records_total{collection}` | Events sent to `dlq_topic` |
 
 Every metric has a `pipeline` label. Go runtime and process metrics are
 included.
