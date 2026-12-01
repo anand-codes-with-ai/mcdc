@@ -14,7 +14,9 @@ name: mcdc
 services:
   mongo:
     image: mongo:${MONGO_VERSION:-8.0}
-    command: ["--replSet", "rs0", "--bind_ip_all", "--port", "${MONGO_PORT:-27017}"]
+    # A small WiredTiger cache keeps the dev stack inside a 4 GB Docker VM; the
+    # default (half of RAM) got mongod OOM-killed after the oplog-roll test.
+    command: ["--replSet", "rs0", "--bind_ip_all", "--port", "${MONGO_PORT:-27017}", "--wiredTigerCacheSizeGB", "0.5"]
     ports: ["${MONGO_PORT:-27017}:${MONGO_PORT:-27017}"]
     environment:
       MONGO_PORT: ${MONGO_PORT:-27017}
