@@ -1,5 +1,5 @@
-// Package offsets stores each pipeline's MongoDB resume token in a compacted
-// Kafka topic, keyed by pipeline ID.
+// Package offsets stores each pipeline's position (snapshot progress or
+// MongoDB resume token) in a compacted Kafka topic, keyed by pipeline ID.
 package offsets
 
 import (
@@ -19,43 +19,127 @@ import (
 // ponytail: fixed name, make it configurable when two mcdc fleets share a cluster.
 const Topic = "__mcdc_offsets"
 
+// State is where a pipeline is. Exactly one phase applies:
+//   - Snapshot != nil: the initial snapshot is in progress.
+//   - Token != nil: streaming; resume after Token.
+//   - StartAt != nil: the snapshot is done; start streaming at StartAt.
+type State struct {
+	Token    bson.Raw
+	StartAt  *bson.Timestamp
+	Snapshot *Snapshot
+}
+
+// Snapshot is the progress of an initial snapshot.
+type Snapshot struct {
+	// ClusterTime is the snapshot time T. Streaming starts right after it.
+	ClusterTime bson.Timestamp
+	// PointInTime is true while every read so far came from the snapshot at
+	// ClusterTime. It turns false when the snapshot outlives MongoDB's
+	// history window and mcdc continues with ordinary reads.
+	PointInTime bool
+	Done        []string // collections finished
+	Collection  string   // collection in progress, if any
+	LastID      bson.Raw // {"_id": <last _id emitted>} in Collection
+}
+
 type value struct {
 	V           int             `json:"v"`
-	ResumeToken json.RawMessage `json:"resume_token"` // canonical Extended JSON
+	ResumeToken json.RawMessage `json:"resume_token,omitempty"` // canonical Extended JSON
+	StartAt     *timestamp      `json:"start_at,omitempty"`
+	Snapshot    *snapshotValue  `json:"snapshot,omitempty"`
 	UpdatedAt   time.Time       `json:"updated_at"`
 }
 
-// Record builds the offsets record that stores token for pipelineID.
-func Record(pipelineID string, token bson.Raw, now time.Time) (*kgo.Record, error) {
-	tok, err := bson.MarshalExtJSON(token, true, false)
-	if err != nil {
-		return nil, fmt.Errorf("encode resume token: %w", err)
+type timestamp struct {
+	T uint32 `json:"t"`
+	I uint32 `json:"i"`
+}
+
+type snapshotValue struct {
+	ClusterTime timestamp       `json:"cluster_time"`
+	PointInTime bool            `json:"point_in_time"`
+	Done        []string        `json:"done"`
+	Collection  string          `json:"collection,omitempty"`
+	LastID      json.RawMessage `json:"last_id,omitempty"` // canonical Extended JSON keeps the _id type exact
+}
+
+// Record builds the offsets record that stores st for pipelineID.
+func Record(pipelineID string, st State, now time.Time) (*kgo.Record, error) {
+	v := value{V: 1, UpdatedAt: now.UTC()}
+	var err error
+	if st.Token != nil {
+		if v.ResumeToken, err = bson.MarshalExtJSON(st.Token, true, false); err != nil {
+			return nil, fmt.Errorf("encode resume token: %w", err)
+		}
 	}
-	v, err := json.Marshal(value{V: 1, ResumeToken: tok, UpdatedAt: now.UTC()})
+	if st.StartAt != nil {
+		v.StartAt = &timestamp{st.StartAt.T, st.StartAt.I}
+	}
+	if sn := st.Snapshot; sn != nil {
+		v.Snapshot = &snapshotValue{
+			ClusterTime: timestamp{sn.ClusterTime.T, sn.ClusterTime.I},
+			PointInTime: sn.PointInTime,
+			Done:        sn.Done,
+			Collection:  sn.Collection,
+		}
+		if sn.LastID != nil {
+			if v.Snapshot.LastID, err = bson.MarshalExtJSON(sn.LastID, true, false); err != nil {
+				return nil, fmt.Errorf("encode snapshot position: %w", err)
+			}
+		}
+	}
+	b, err := json.Marshal(v)
 	if err != nil {
 		return nil, err
 	}
-	return &kgo.Record{Topic: Topic, Key: []byte(pipelineID), Value: v}, nil
+	return &kgo.Record{Topic: Topic, Key: []byte(pipelineID), Value: b}, nil
 }
 
-// decode returns the token stored in an offsets record value. A nil or empty
-// value is a tombstone and means no stored token.
-func decode(v []byte) (bson.Raw, error) {
-	if len(v) == 0 {
+// Reset builds a tombstone for pipelineID: the next run behaves as if the
+// pipeline never ran (and snapshots again if configured to).
+func Reset(pipelineID string) *kgo.Record {
+	return &kgo.Record{Topic: Topic, Key: []byte(pipelineID)}
+}
+
+// decode returns the state in an offsets record value. A nil or empty value
+// is a tombstone and means no state.
+func decode(b []byte) (*State, error) {
+	if len(b) == 0 {
 		return nil, nil
 	}
-	var val value
-	if err := json.Unmarshal(v, &val); err != nil {
+	var v value
+	if err := json.Unmarshal(b, &v); err != nil {
 		return nil, fmt.Errorf("decode offsets record: %w", err)
 	}
-	if val.V != 1 {
-		return nil, fmt.Errorf("offsets record version %d is not supported", val.V)
+	if v.V != 1 {
+		return nil, fmt.Errorf("offsets record version %d is not supported", v.V)
 	}
-	var token bson.Raw
-	if err := bson.UnmarshalExtJSON(val.ResumeToken, true, &token); err != nil {
-		return nil, fmt.Errorf("decode resume token: %w", err)
+	st := &State{}
+	if v.ResumeToken != nil {
+		if err := bson.UnmarshalExtJSON(v.ResumeToken, true, &st.Token); err != nil {
+			return nil, fmt.Errorf("decode resume token: %w", err)
+		}
 	}
-	return token, nil
+	if v.StartAt != nil {
+		st.StartAt = &bson.Timestamp{T: v.StartAt.T, I: v.StartAt.I}
+	}
+	if sv := v.Snapshot; sv != nil {
+		st.Snapshot = &Snapshot{
+			ClusterTime: bson.Timestamp{T: sv.ClusterTime.T, I: sv.ClusterTime.I},
+			PointInTime: sv.PointInTime,
+			Done:        sv.Done,
+			Collection:  sv.Collection,
+		}
+		if sv.LastID != nil {
+			if err := bson.UnmarshalExtJSON(sv.LastID, true, &st.Snapshot.LastID); err != nil {
+				return nil, fmt.Errorf("decode snapshot position: %w", err)
+			}
+		}
+	}
+	if st.Token == nil && st.StartAt == nil && st.Snapshot == nil {
+		return nil, errors.New("offsets record has no resume token, start time or snapshot")
+	}
+	return st, nil
 }
 
 // EnsureTopic creates the offsets topic if missing and refuses to run on one
@@ -92,12 +176,12 @@ func Marker(pipelineID string, now time.Time) *kgo.Record {
 	return &kgo.Record{Topic: Topic, Key: []byte(pipelineID + "#start"), Value: []byte(now.UTC().Format(time.RFC3339Nano))}
 }
 
-// Load returns the latest committed token for pipelineID, or nil if none. It
+// Load returns the latest committed state for pipelineID, or nil if none. It
 // reads with read_committed until it has seen offset until, the offset of a
 // committed marker. Stopping at a committed record we wrote ourselves always
 // ends: stopping at the last stable offset can hang when the log ends in
 // aborted records or transaction markers, which read_committed never returns.
-func Load(ctx context.Context, seeds []string, pipelineID string, until int64) (bson.Raw, error) {
+func Load(ctx context.Context, seeds []string, pipelineID string, until int64) (*State, error) {
 	cl, err := kgo.NewClient(
 		kgo.SeedBrokers(seeds...),
 		kgo.FetchIsolationLevel(kgo.ReadCommitted()),
