@@ -33,6 +33,7 @@ import (
 
 	"github.com/anand-codes-with-ai/mcdc/internal/config"
 	"github.com/anand-codes-with-ai/mcdc/internal/envelope"
+	"github.com/anand-codes-with-ai/mcdc/internal/metrics"
 	"github.com/anand-codes-with-ai/mcdc/internal/offsets"
 	"github.com/anand-codes-with-ai/mcdc/internal/source"
 )
@@ -94,6 +95,7 @@ func Run(ctx context.Context, cfg config.Pipeline, log *slog.Logger) error {
 	defer admin.Close()
 
 	p := &pipeline{cfg: cfg, log: log, db: mc.Database(cfg.Mongo.Database), adm: kadm.NewClient(admin)}
+	metrics.Start(cfg.ID)
 	backoff := backoffMin
 	for {
 		progressed, err := p.runOnce(ctx)
@@ -106,6 +108,7 @@ func Run(ctx context.Context, cfg config.Pipeline, log *slog.Logger) error {
 		if progressed {
 			backoff = backoffMin
 		}
+		metrics.Restarts.WithLabelValues(cfg.ID).Inc()
 		log.Warn("pipeline error, restarting from committed offset", "err", err, "backoff", backoff)
 		select {
 		case <-ctx.Done():
@@ -263,6 +266,7 @@ func (p *pipeline) stream(ctx context.Context, kc *kgo.Client, start source.Star
 			return err
 		}
 		saved, savedAt, *progressed = b.Token, time.Now(), true
+		p.observe(b.Events)
 		prog.add(p.log, b.Events)
 		if ctx.Err() != nil {
 			return ctx.Err()
@@ -297,7 +301,18 @@ func readBatches(ctx context.Context, cs *mongo.ChangeStream, out chan<- readRes
 // commit produces recs in one transaction and commits it. On any error it
 // aborts on a best-effort basis and returns the error; the caller then
 // discards the producer.
-func (p *pipeline) commit(ctx context.Context, kc *kgo.Client, recs []*kgo.Record) error {
+func (p *pipeline) commit(ctx context.Context, kc *kgo.Client, recs []*kgo.Record) (err error) {
+	start := time.Now()
+	defer func() {
+		result := "committed"
+		if err != nil {
+			result = "failed"
+		} else {
+			metrics.CommitSeconds.WithLabelValues(p.cfg.ID).Observe(time.Since(start).Seconds())
+			metrics.Committed(p.cfg.ID)
+		}
+		metrics.Transactions.WithLabelValues(p.cfg.ID, result).Inc()
+	}()
 	if err := kc.BeginTransaction(); err != nil {
 		return kafkaErr("begin transaction", err)
 	}
@@ -370,6 +385,23 @@ func (p *pipeline) records(b source.Batch) ([]*kgo.Record, error) {
 		return nil, err
 	}
 	return append(recs, off), nil
+}
+
+// observe records committed change events in the metrics.
+func (p *pipeline) observe(evs []bson.Raw) {
+	if len(evs) == 0 {
+		metrics.Lag.WithLabelValues(p.cfg.ID).Set(0) // a heartbeat: caught up
+		return
+	}
+	for _, ev := range evs {
+		coll, _ := ev.Lookup("ns", "coll").StringValueOK()
+		op, _ := ev.Lookup("operationType").StringValueOK()
+		metrics.Events.WithLabelValues(p.cfg.ID, coll, op).Inc()
+	}
+	metrics.BatchEvents.WithLabelValues(p.cfg.ID).Observe(float64(len(evs)))
+	if wall, ok := evs[len(evs)-1].Lookup("wallTime").DateTimeOK(); ok {
+		metrics.Lag.WithLabelValues(p.cfg.ID).Set(time.Since(time.UnixMilli(wall)).Seconds())
+	}
 }
 
 func (p *pipeline) classify(err error) error {
