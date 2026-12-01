@@ -1,15 +1,115 @@
 # mcdc
 
-Lightweight MongoDB to Kafka/Redpanda change data capture in a single Go binary.
+MongoDB change data capture into Kafka or Redpanda: one static binary, one
+YAML file, exactly-once into Kafka, Debezium-compatible events.
 
-> **Status: early development (milestone 4 of 5). Exactly-once, initial snapshot, Debezium and raw formats; no metrics yet. Not production ready.**
+- **Exactly-once into Kafka.** Each batch of change events and its MongoDB
+  resume position are committed in one Kafka transaction. Consumers that read
+  with `isolation.level=read_committed` see every change once, even when mcdc
+  is killed mid-transaction ([chaos results](#chaos-test-results)).
+- **Drop-in for Debezium consumers.** The default output matches the Debezium
+  MongoDB connector 3.7.1.Final, down to the bytes of its JSON strings,
+  checked against a real Debezium run.
+- **Initial snapshot without overlap.** Existing documents are copied from one
+  point-in-time MongoDB snapshot, and streaming starts right after it.
+- **Nothing else to run.** No Kafka Connect, no JVM, no external checkpoint
+  store: positions live in a compacted Kafka topic.
+- **Observable.** Prometheus `/metrics` (including lag) and `/healthz`.
 
-Goals for v0.1:
+**Status:** v0.1.0, the first release. MongoDB 6.0+ replica sets; CI tests
+MongoDB 7.0, 8.0 and 9.0 against Redpanda. Sharded clusters are not
+supported yet ([limitations](#limitations)).
 
-- One static binary, one YAML file. No Kafka Connect, no JVM, no external cache.
-- Exactly-once delivery into Kafka for consumers using `isolation.level=read_committed`.
-- Debezium-compatible MongoDB event envelope, plus a raw Extended JSON mode.
-- MongoDB 6.0+ replica sets. CI tests 7.0, 8.0 and 9.0.
+## Quick start
+
+You need a MongoDB 6.0+ **replica set** (change streams need the oplog) and
+Kafka or Redpanda with transactions enabled, which is the default for both.
+The MongoDB user needs the `read` role on the database.
+
+**1. Install** a binary from the
+[releases page](https://github.com/anand-codes-with-ai/mcdc/releases) or use
+the image:
+
+```sh
+curl -L https://github.com/anand-codes-with-ai/mcdc/releases/download/v0.1.0/mcdc_0.1.0_linux_amd64.tar.gz | tar xz
+# or
+docker pull ghcr.io/anand-codes-with-ai/mcdc:v0.1.0
+```
+
+**2. Create one topic per collection**, named
+`<topic_prefix>.<database>.<collection>`. mcdc does not create data topics:
+the partition count decides how keys spread, so it is your choice. mcdc
+creates its own offsets topic, `__mcdc_offsets` (compacted).
+
+```sh
+rpk topic create shop.shop.orders shop.shop.customers -p 6
+# or: kafka-topics.sh --bootstrap-server localhost:9092 --create --topic shop.shop.orders --partitions 6
+```
+
+**3. Write `mcdc.yaml`:**
+
+```yaml
+pipelines:
+  - id: shop
+    mongo:
+      uri: "mongodb://user:pass@mongo1:27017/?replicaSet=rs0"
+      database: shop
+      collections: [orders, customers]
+    kafka:
+      brokers: ["localhost:9092"]
+      topic_prefix: shop
+```
+
+**4. Run it:**
+
+```sh
+./mcdc -config mcdc.yaml          # -check only validates the config
+# or
+docker run -v "$PWD/mcdc.yaml:/etc/mcdc/mcdc.yaml:ro" -p 9090:9090 ghcr.io/anand-codes-with-ai/mcdc:v0.1.0
+```
+
+mcdc snapshots the existing documents, then streams changes. Stop it with
+SIGINT or SIGTERM; it finishes the current batch first.
+
+**5. Consume with `read_committed`:**
+
+```sh
+kcat -C -b localhost:9092 -t shop.shop.orders -X isolation.level=read_committed
+```
+
+## Configuration
+
+Every option, with its default:
+
+```yaml
+pipelines:                      # one or more; each has its own change stream
+  - id: shop                    # required. Stable: Kafka transactional.id is
+                                # mcdc-<id> and offsets are keyed by it.
+                                # Renaming a pipeline starts it from scratch.
+    mongo:
+      uri: "mongodb://..."      # required; must reach a replica set
+      database: shop            # required
+      collections: [orders]     # required; one stream covers them all
+    kafka:
+      brokers: ["host:9092"]    # required
+      topic_prefix: shop        # required; topics are <prefix>.<db>.<collection>
+      max_record_bytes: 1000000 # your broker's or topic's max message size
+    format: debezium            # debezium | raw
+    debezium:
+      schemas: true             # {schema, payload} wrapper, like JsonConverter schemas.enable
+      tombstones: true          # null-value record after each delete
+    images: auto                # auto: pre/post images if every collection has
+                                #   changeStreamPreAndPostImages enabled, else update_lookup
+                                # pre_post | update_lookup
+    snapshot: initial           # initial | never
+    on_history_lost: fail       # fail | resnapshot
+    on_oversize: fail           # fail | dlq
+    dlq_topic: ""               # required with on_oversize: dlq; must exist
+http:
+  addr: ":9090"                 # /metrics and /healthz
+```
+
+Unknown keys are rejected, and mcdc reports every config error at once.
 
 ## Delivery guarantee
 
@@ -32,6 +132,31 @@ chaos-only build of mcdc kills itself between producing a batch and
 committing it). A `read_committed` consumer must then see every mutation
 exactly once and in order per document. Another chaos test kills mcdc during
 a 200,000-document snapshot.
+
+## Chaos test results
+
+Correctness is the product, so every pull request runs these against the real
+mcdc binary, MongoDB 8.0 and Redpanda in CI. Numbers from the CI run of the
+last change before v0.1.0:
+
+| Test | What happens | Volume | Lost | Duplicated | Reordered |
+|---|---|---|---|---|---|
+| `TestChaosKill9` | 25 `kill -9`s while writers run; 12 land between produce and commit | 125,700 mutations, 4,720 aborted records seen by a `read_uncommitted` reader | 0 | 0 | 0 |
+| `TestChaosKillDuringSnapshot` | 12 kills during a snapshot | 200,000 documents, 13 snapshot resumes | 0 | 0 | 0 |
+| `TestKafkaOutage` | Redpanda paused 40 s under load | 185,100 mutations | 0 | 0 | 0 |
+| `TestMongoOutage` | MongoDB paused 20 s | 2,000 mutations | 0 | 0 | 0 |
+| `TestHistoryLost` | Oplog rolled past stopped pipelines | `resnapshot` copies again, `fail` stops | | | |
+| `TestBurst` | Bulk inserts, one `updateMany`, one `deleteMany` | 125,000 events at about 37,000 events/s on a CI runner | 0 | 0 | 0 |
+
+A consumer reading with `read_committed` checks every mutation: present
+exactly once, in order per document. The tests also fail if they stop
+proving anything, for example if no kill landed inside a transaction. Run
+them yourself:
+
+```sh
+docker compose -f deploy/docker-compose.yml up -d --wait
+go test -tags chaos -v -timeout 30m ./test/chaos/
+```
 
 ## Initial snapshot
 
@@ -101,6 +226,26 @@ Known differences:
 The change stream event as canonical Extended JSON, keyed by
 `{"_id": ...}`. Snapshot documents use `operationType: "read"`.
 
+## Failure handling
+
+| Failure | What mcdc does | Tested by |
+|---|---|---|
+| mcdc crashes (`kill -9`) | Restarts from the last committed batch; aborted batches are replayed | `TestChaosKill9`, `TestChaosKillDuringSnapshot` |
+| Kafka unavailable | Retries with backoff (1 s to 30 s); nothing advances without a commit | `TestKafkaOutage` (Redpanda paused 40 s) |
+| MongoDB unavailable | The driver waits or mcdc restarts from the committed offset | `TestMongoOutage` (MongoDB paused 20 s) |
+| A commit fails or its outcome is unknown | Aborts, then restarts from what Kafka committed | `TestPipelineFailedCommitsAreReplayedOnce` |
+| Event larger than `kafka.max_record_bytes` | `on_oversize: fail` (default) stops mcdc; `dlq` writes a small record to `dlq_topic` instead, in the same transaction | `TestOversizeGoesToDLQ` |
+| Resume point gone from the oplog | `on_history_lost: fail` (default) stops mcdc; `resnapshot` snapshots again | `TestHistoryLost` (real oplog rollover) |
+| Database dropped or renamed | Stops mcdc | `TestPipelineDatabaseDropIsFatal` |
+| A second mcdc runs the same pipeline | The newer one fences the older, which stops | `TestPipelineSecondInstanceFencesFirst` |
+
+**Record size.** Set `kafka.max_record_bytes` to your broker's (or topic's)
+max message size; the default is 1,000,000. mcdc keeps 256 bytes of it for
+Kafka's framing. With `on_oversize: dlq`, the DLQ record holds the pipeline,
+database, collection, operation, key, cluster time and size, not the
+document (that is what did not fit). The DLQ topic must exist. Oversize
+events count in `mcdc_dlq_records_total`.
+
 ## Load and scaling
 
 - **Bursts.** Batches grow with load, up to 5000 events or 8 MiB, one Kafka
@@ -122,26 +267,6 @@ The change stream event as canonical Extended JSON, keyed by
 - **Redpanda latency.** A `read_committed` fetch can wait up to the consumer's
   `fetch.max.wait` (default 500 ms in the Java client, 5 s in franz-go) before
   it sees a commit. Lower it for latency-sensitive consumers.
-
-## Failure handling
-
-| Failure | What mcdc does | Tested by |
-|---|---|---|
-| mcdc crashes (`kill -9`) | Restarts from the last committed batch; aborted batches are replayed | `TestChaosKill9`, `TestChaosKillDuringSnapshot` |
-| Kafka unavailable | Retries with backoff (1 s to 30 s); nothing advances without a commit | `TestKafkaOutage` (Redpanda paused 40 s) |
-| MongoDB unavailable | The driver waits or mcdc restarts from the committed offset | `TestMongoOutage` (MongoDB paused 20 s) |
-| A commit fails or its outcome is unknown | Aborts, then restarts from what Kafka committed | `TestPipelineFailedCommitsAreReplayedOnce` |
-| Event larger than `kafka.max_record_bytes` | `on_oversize: fail` (default) stops mcdc; `dlq` writes a small record to `dlq_topic` instead, in the same transaction | `TestOversizeGoesToDLQ` |
-| Resume point gone from the oplog | `on_history_lost: fail` (default) stops mcdc; `resnapshot` snapshots again | `TestHistoryLost` (real oplog rollover) |
-| Database dropped or renamed | Stops mcdc | `TestPipelineDatabaseDropIsFatal` |
-| A second mcdc runs the same pipeline | The newer one fences the older, which stops | `TestPipelineSecondInstanceFencesFirst` |
-
-**Record size.** Set `kafka.max_record_bytes` to your broker's (or topic's)
-max message size; the default is 1,000,000. mcdc keeps 256 bytes of it for
-Kafka's framing. With `on_oversize: dlq`, the DLQ record holds the pipeline,
-database, collection, operation, key, cluster time and size, not the
-document (that is what did not fit). The DLQ topic must exist. Oversize
-events count in `mcdc_dlq_records_total`.
 
 ## Monitoring
 
@@ -167,13 +292,39 @@ included.
 minutes (idle pipelines commit a heartbeat every 10 s), else 503, with a JSON
 body listing each pipeline.
 
+## How it compares
+
+| | Runs as | Also needs | Where the resume position is stored |
+|---|---|---|---|
+| **mcdc** | One Go binary | Nothing | Kafka topic, in the same transaction as the events |
+| Debezium MongoDB connector | Kafka Connect (JVM) | A Kafka Connect cluster | Kafka Connect offsets |
+| Debezium Server | One JVM process | Nothing (Red Hat's build is a developer preview) | Its own offset store |
+| MongoDB Kafka Connector | Kafka Connect (JVM) | A Kafka Connect cluster | Kafka Connect offsets |
+| Redpanda Connect `mongodb_cdc` | One Go binary | An Enterprise license when self-managed; a cache (e.g. Redis) for checkpoints | The external cache |
+
+mcdc's exactly-once claim is the one tested above; check each project's docs
+for its own delivery guarantees.
+
+## Limitations
+
+- **Sharded clusters** are not supported.
+- **One change stream per pipeline**, so one pipeline has a throughput
+  ceiling; split collections across pipelines to scale out.
+- **Collections added to a pipeline later** are not snapshotted.
+- **DDL events are ignored.** Dropping a collection produces no delete
+  events; dropping or renaming the database stops mcdc.
+- **Kafka-protocol brokers only**, JSON only (no Avro or Schema Registry).
+- **Debezium compatibility** has the known differences listed
+  [above](#format-debezium-default).
+
 ## Development
 
 ```sh
 go test ./...                                          # unit tests
 docker compose -f deploy/docker-compose.yml up -d --wait
 go test -tags integration ./test/integration/          # needs the compose stack
-go test -tags chaos -v ./test/chaos/                   # kill -9 and burst tests
+go test -tags chaos -v -timeout 30m ./test/chaos/      # kill -9, outage, snapshot, burst
+test/golden/capture.sh                                 # re-capture Debezium golden events
 go run ./cmd/mcdc -check -config mcdc.example.yaml     # validates the config
 ```
 

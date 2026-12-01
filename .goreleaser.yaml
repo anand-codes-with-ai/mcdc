@@ -1,0 +1,50 @@
+# Release config: static binaries, archives, checksums and a multi-arch image.
+# Checked in CI on every PR (goreleaser check + a snapshot build); a v* tag
+# runs .github/workflows/release.yml to publish.
+version: 2
+
+project_name: mcdc
+
+builds:
+  - id: mcdc
+    main: ./cmd/mcdc
+    binary: mcdc
+    env:
+      - CGO_ENABLED=0
+    goos: [linux, darwin]
+    goarch: [amd64, arm64]
+    flags: [-trimpath]
+    ldflags:
+      - -s -w -X main.version={{.Version}}
+
+archives:
+  - formats: [tar.gz]
+    files:
+      - LICENSE
+      - README.md
+      - mcdc.example.yaml
+
+checksum:
+  name_template: checksums.txt
+
+changelog:
+  sort: asc
+  filters:
+    exclude:
+      - "^Merge pull request"
+
+dockers_v2:
+  - images:
+      - ghcr.io/anand-codes-with-ai/mcdc
+    tags:
+      - "v{{ .Version }}"
+      - "{{ if not .Prerelease }}latest{{ end }}"
+    platforms:
+      - linux/amd64
+      - linux/arm64
+    annotations:
+      "org.opencontainers.image.description": "MongoDB to Kafka/Redpanda CDC in one binary, exactly-once into Kafka"
+      "org.opencontainers.image.source": "https://github.com/anand-codes-with-ai/mcdc"
+      "org.opencontainers.image.licenses": "Apache-2.0"
+      "org.opencontainers.image.version": "{{ .Version }}"
+      "org.opencontainers.image.revision": "{{ .FullCommit }}"
