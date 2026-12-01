@@ -12,6 +12,7 @@ import (
 	"go.mongodb.org/mongo-driver/v2/mongo/options"
 
 	"github.com/anand-codes-with-ai/mcdc/internal/envelope"
+	"github.com/anand-codes-with-ai/mcdc/internal/metrics"
 	"github.com/anand-codes-with-ai/mcdc/internal/offsets"
 	"github.com/anand-codes-with-ai/mcdc/internal/source"
 )
@@ -63,6 +64,8 @@ func (p *pipeline) snapshot(ctx context.Context, kc *kgo.Client, sn *offsets.Sna
 		return ctx
 	}
 
+	metrics.SnapshotInProgress.WithLabelValues(p.cfg.ID).Set(1)
+	defer metrics.SnapshotInProgress.WithLabelValues(p.cfg.ID).Set(0)
 	p.log.Info("snapshot", "resuming", sn.ClusterTime != (bson.Timestamp{}), "point_in_time", sn.PointInTime,
 		"done", sn.Done, "collection", sn.Collection)
 	for _, coll := range p.cfg.Mongo.Collections {
@@ -110,6 +113,8 @@ func (p *pipeline) snapshot(ctx context.Context, kc *kgo.Client, sn *offsets.Sna
 				return offsets.State{}, err
 			}
 			count += len(docs)
+			metrics.SnapshotDocuments.WithLabelValues(p.cfg.ID, coll).Add(float64(len(docs)))
+			metrics.Events.WithLabelValues(p.cfg.ID, coll, "read").Add(float64(len(docs)))
 			if done {
 				p.log.Info("snapshot collection done", "collection", coll, "documents", count,
 					"seconds", int(time.Since(started).Seconds()), "point_in_time", sn.PointInTime)

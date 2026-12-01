@@ -15,7 +15,10 @@ import (
 	"cmp"
 	"context"
 	"fmt"
+	"io"
 	"math/rand/v2"
+	"net"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -73,6 +76,7 @@ type setup struct {
 	mdb    *mongo.Database
 	cfg    string
 	log    *os.File
+	http   string // host:port of /metrics and /healthz
 }
 
 func newSetup(t *testing.T, colls ...string) *setup {
@@ -111,12 +115,14 @@ func newSetupWith(t *testing.T, extra string, colls ...string) *setup {
 
 	dir := t.TempDir()
 	s.cfg = filepath.Join(dir, "mcdc.yaml")
+	s.http = freeAddr(t)
 	cfg := fmt.Sprintf(`pipelines:
   - id: %s
     mongo: {uri: %q, database: %s, collections: [%s]}
     kafka: {brokers: [%q], topic_prefix: %s}
     format: raw
-%s`, id, mongoURI, s.db, strings.Join(colls, ", "), broker, id, extra)
+%shttp: {addr: %q}
+`, id, mongoURI, s.db, strings.Join(colls, ", "), broker, id, extra, s.http)
 	if err := os.WriteFile(s.cfg, []byte(cfg), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -525,6 +531,22 @@ func TestBurst(t *testing.T) {
 		total, lost, dup, reordered, writeTime.Round(time.Millisecond), elapsed.Round(time.Millisecond),
 		int(float64(total)/elapsed.Seconds()))
 	logProgress(t, s.log.Name())
+
+	// The real binary's metrics agree with what the consumer saw.
+	if code, body := s.get("/healthz"); code != 200 {
+		t.Errorf("/healthz: %d %s", code, body)
+	}
+	_, body := s.get("/metrics")
+	t.Logf("METRICS: mcdc_events_total=%v mcdc_transactions_total=%v mcdc_lag_seconds=%v",
+		metricSum(body, "mcdc_events_total"), metricSum(body, "mcdc_transactions_total"), metricSum(body, "mcdc_lag_seconds"))
+	if n := metricSum(body, "mcdc_events_total"); n < float64(total) {
+		t.Errorf("mcdc_events_total = %v, want at least %d", n, total) // probes add a few
+	}
+	for _, m := range []string{"mcdc_lag_seconds", "mcdc_commit_duration_seconds_count", "mcdc_last_commit_timestamp_seconds", "go_goroutines"} {
+		if !strings.Contains(body, m) {
+			t.Errorf("/metrics has no %s", m)
+		}
+	}
 }
 
 // logProgress copies mcdc's progress lines (throughput and lag) into the test log.
@@ -540,4 +562,40 @@ func logProgress(t *testing.T, path string) {
 			t.Log(sc.Text())
 		}
 	}
+}
+
+// freeAddr returns a free localhost address for mcdc's HTTP server.
+func freeAddr(t *testing.T) string {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	return ln.Addr().String()
+}
+
+// get fetches a path from mcdc's HTTP server.
+func (s *setup) get(path string) (int, string) {
+	s.t.Helper()
+	resp, err := http.Get("http://" + s.http + path)
+	if err != nil {
+		s.t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	b, _ := io.ReadAll(resp.Body)
+	return resp.StatusCode, string(b)
+}
+
+// metricSum adds up every sample of a metric in Prometheus text format.
+func metricSum(body, name string) float64 {
+	var sum float64
+	for _, line := range strings.Split(body, "\n") {
+		if strings.HasPrefix(line, name+"{") || strings.HasPrefix(line, name+" ") {
+			f := strings.Fields(line)
+			v, _ := strconv.ParseFloat(f[len(f)-1], 64)
+			sum += v
+		}
+	}
+	return sum
 }
