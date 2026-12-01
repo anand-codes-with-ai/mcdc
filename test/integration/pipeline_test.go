@@ -76,7 +76,7 @@ func newEnvOn(t *testing.T, brokers []string, collections ...string) *env {
 	cfg := config.Pipeline{
 		ID:            name,
 		Mongo:         config.Mongo{URI: mongoURI, Database: "db" + fmt.Sprint(time.Now().UnixNano()), Collections: collections},
-		Kafka:         config.Kafka{Brokers: brokers, TopicPrefix: name},
+		Kafka:         config.Kafka{Brokers: brokers, TopicPrefix: name, MaxRecordBytes: 1_000_000},
 		Format:        "raw",
 		Images:        "auto",
 		OnHistoryLost: "fail",
@@ -328,7 +328,7 @@ func TestPipelineOversizeIsFatal(t *testing.T) {
 		t.Fatal(err)
 	}
 	err := r.wait(t)
-	if _, ok := errors.AsType[*pipeline.Fatal](err); !ok || !strings.Contains(err.Error(), "byte limit") {
+	if _, ok := errors.AsType[*pipeline.Fatal](err); !ok || !strings.Contains(err.Error(), "max_record_bytes") {
 		t.Fatalf("want fatal size error, got %v", err)
 	}
 }
