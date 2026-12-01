@@ -19,6 +19,10 @@ import (
 // ponytail: fixed name, make it configurable when two mcdc fleets share a cluster.
 const Topic = "__mcdc_offsets"
 
+// loadTimeout bounds Load; above the 40s default transaction timeout, after
+// which brokers abort a transaction left open.
+const loadTimeout = 2 * time.Minute
+
 // State is where a pipeline is. Exactly one phase applies:
 //   - Snapshot != nil: the initial snapshot is in progress.
 //   - Token != nil: streaming; resume after Token.
@@ -182,6 +186,10 @@ func Marker(pipelineID string, now time.Time) *kgo.Record {
 // ends: stopping at the last stable offset can hang when the log ends in
 // aborted records or transaction markers, which read_committed never returns.
 func Load(ctx context.Context, seeds []string, pipelineID string, until int64) (*State, error) {
+	// A transaction the broker has not resolved can hold read_committed
+	// reads back. Give up and let the caller retry rather than hang.
+	ctx, cancel := context.WithTimeout(ctx, loadTimeout)
+	defer cancel()
 	cl, err := kgo.NewClient(
 		kgo.SeedBrokers(seeds...),
 		kgo.FetchIsolationLevel(kgo.ReadCommitted()),

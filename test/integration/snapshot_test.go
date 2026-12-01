@@ -240,3 +240,18 @@ func TestSnapshotFallsBackAfterHistoryWindow(t *testing.T) {
 		t.Error("want the history window warning in the logs")
 	}
 }
+
+// Snapshotting a collection that does not exist yet still records a real
+// snapshot time T (MongoDB returns no snapshot time for a read of a missing
+// collection, so T must not come from the read), and streaming starts after it.
+func TestSnapshotOfMissingCollection(t *testing.T) {
+	e := newEnv(t, "ghost")
+	e.createTopics()
+	r := e.start()
+	defer r.stop()
+	e.waitStreaming()
+	logs := e.logs.String()
+	if !strings.Contains(logs, `msg="snapshot done"`) || strings.Contains(logs, "{T:0 ") {
+		t.Fatalf("want a snapshot with a real cluster time; logs:\n%s", logs)
+	}
+}

@@ -1,0 +1,23 @@
+# Debezium Kafka Connect, joined to the mcdc dev stack (deploy/docker-compose.yml),
+# used only by capture.sh to record golden events. Not used in CI.
+name: mcdc-golden
+
+services:
+  connect:
+    image: quay.io/debezium/connect:3.7.1.Final
+    environment:
+      BOOTSTRAP_SERVERS: redpanda:9092
+      GROUP_ID: mcdc-golden
+      CONFIG_STORAGE_TOPIC: mcdc_golden_configs
+      OFFSET_STORAGE_TOPIC: mcdc_golden_offsets
+      STATUS_STORAGE_TOPIC: mcdc_golden_status
+    # Share mongod's network namespace: the replica set member is
+    # localhost:<port>, and Debezium requires replicaSet= in its URI, so the
+    # driver must reach that address. REST is used via docker exec.
+    network_mode: container:mcdc-mongo-1
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sf localhost:8083/connectors"]
+      interval: 3s
+      timeout: 5s
+      retries: 60
+

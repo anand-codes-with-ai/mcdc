@@ -40,13 +40,19 @@ func (p *pipeline) snapshot(ctx context.Context, kc *kgo.Client, sn *offsets.Sna
 		}
 	}
 	defer endSession()
-	if sn.PointInTime {
-		o := options.Session().SetSnapshot(true)
-		if sn.ClusterTime != (bson.Timestamp{}) {
-			o.SetSnapshotTime(sn.ClusterTime)
+	if sn.ClusterTime == (bson.Timestamp{}) {
+		// Pick T up front. Taking it from the session after the first read
+		// fails when that collection does not exist yet: MongoDB then
+		// returns no snapshot time.
+		t, err := majorityTime(ctx, p.db.Client())
+		if err != nil {
+			return offsets.State{}, err
 		}
+		sn.ClusterTime = t
+	}
+	if sn.PointInTime {
 		var err error
-		if sess, err = p.db.Client().StartSession(o); err != nil {
+		if sess, err = p.db.Client().StartSession(options.Session().SetSnapshot(true).SetSnapshotTime(sn.ClusterTime)); err != nil {
 			return offsets.State{}, err
 		}
 	}
@@ -80,9 +86,6 @@ func (p *pipeline) snapshot(ctx context.Context, kc *kgo.Client, sn *offsets.Sna
 			if err != nil {
 				return offsets.State{}, err
 			}
-			if sess != nil && sn.ClusterTime == (bson.Timestamp{}) {
-				sn.ClusterTime = sess.SnapshotTime()
-			}
 
 			next := offsets.State{Snapshot: sn}
 			if done {
@@ -95,7 +98,8 @@ func (p *pipeline) snapshot(ctx context.Context, kc *kgo.Client, sn *offsets.Sna
 					return offsets.State{}, err
 				}
 			}
-			recs, err := p.readRecords(coll, docs, next)
+			lastOfSnapshot := done && len(sn.Done) == len(p.cfg.Mongo.Collections)
+			recs, err := p.readRecords(coll, docs, next, lastOfSnapshot)
 			if err != nil {
 				return offsets.State{}, err
 			}
@@ -116,13 +120,27 @@ func (p *pipeline) snapshot(ctx context.Context, kc *kgo.Client, sn *offsets.Sna
 			}
 		}
 	}
-	if sn.ClusterTime == (bson.Timestamp{}) {
-		// Every collection was already done, or the window ran out before
-		// the first read: no T to hand over from.
-		return offsets.State{}, fmt.Errorf("snapshot has no cluster time")
-	}
 	p.log.Info("snapshot done", "cluster_time", sn.ClusterTime, "point_in_time", sn.PointInTime)
 	return offsets.State{StartAt: new(source.After(sn.ClusterTime))}, nil
+}
+
+// majorityTime returns the newest majority-committed cluster time: a snapshot
+// read at it sees every acknowledged write and never waits.
+func majorityTime(ctx context.Context, mc *mongo.Client) (bson.Timestamp, error) {
+	var hello struct {
+		LastWrite struct {
+			MajorityOpTime struct {
+				TS bson.Timestamp `bson:"ts"`
+			} `bson:"majorityOpTime"`
+		} `bson:"lastWrite"`
+	}
+	if err := mc.Database("admin").RunCommand(ctx, bson.D{{Key: "hello", Value: 1}}).Decode(&hello); err != nil {
+		return bson.Timestamp{}, err
+	}
+	if hello.LastWrite.MajorityOpTime.TS == (bson.Timestamp{}) {
+		return bson.Timestamp{}, fmt.Errorf("hello has no lastWrite.majorityOpTime: is this a replica set?")
+	}
+	return hello.LastWrite.MajorityOpTime.TS, nil
 }
 
 // readChunk reads up to one batch of documents of coll in _id order, after
@@ -154,14 +172,32 @@ func (p *pipeline) readChunk(ctx context.Context, coll string, last bson.Raw) (d
 		docs = append(docs, append(bson.Raw(nil), cur.Current...))
 		size += len(cur.Current)
 	}
-	return docs, false, nil
+	// Full chunk: peek so a collection that ends exactly here is reported
+	// done now (its last document is then known). The peeked document is
+	// read again by the next chunk.
+	if cur.Next(ctx) {
+		return docs, false, nil
+	}
+	return docs, cur.Err() == nil, cur.Err()
 }
 
 // readRecords encodes snapshot documents and appends the offsets record for next.
-func (p *pipeline) readRecords(coll string, docs []bson.Raw, next offsets.State) ([]*kgo.Record, error) {
+// last marks the chunk that ends the whole snapshot: its final document is
+// Debezium's snapshot "last".
+func (p *pipeline) readRecords(coll string, docs []bson.Raw, next offsets.State, last bool) ([]*kgo.Record, error) {
 	recs := make([]*kgo.Record, 0, len(docs)+1)
-	for _, doc := range docs {
-		key, val, err := envelope.RawRead(p.cfg.Mongo.Database, coll, doc)
+	for i, doc := range docs {
+		var key, val []byte
+		var err error
+		if p.cfg.Format == "debezium" {
+			marker := "true"
+			if last && i == len(docs)-1 {
+				marker = "last"
+			}
+			key, val, err = p.debezium().Read(coll, doc, marker, time.Now())
+		} else {
+			key, val, err = envelope.RawRead(p.cfg.Mongo.Database, coll, doc)
+		}
 		if err != nil {
 			return nil, err
 		}
