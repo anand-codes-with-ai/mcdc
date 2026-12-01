@@ -63,6 +63,15 @@ func (f *Fatal) Unwrap() error { return f.Err }
 
 func fatalf(format string, args ...any) error { return &Fatal{fmt.Errorf(format, args...)} }
 
+// Version is mcdc's version, set by main. Debezium events carry it as
+// source.version.
+var Version = "dev"
+
+func (p *pipeline) debezium() envelope.Debezium {
+	return envelope.Debezium{Prefix: p.cfg.Kafka.TopicPrefix, DB: p.cfg.Mongo.Database,
+		Schemas: *p.cfg.Debezium.Schemas, Version: "mcdc-" + Version}
+}
+
 // TransactionalID is the Kafka transactional.id of a pipeline. Renaming a
 // pipeline therefore makes it a new pipeline with no saved offset.
 func TransactionalID(pipelineID string) string { return "mcdc-" + pipelineID }
@@ -337,7 +346,13 @@ func (p *pipeline) records(b source.Batch) ([]*kgo.Record, error) {
 		if !slices.Contains(p.cfg.Mongo.Collections, coll) {
 			return nil, fmt.Errorf("event for unexpected collection %q", coll)
 		}
-		key, val, err := envelope.Raw(ev)
+		var key, val []byte
+		var err error
+		if p.cfg.Format == "debezium" {
+			key, val, err = p.debezium().Change(ev, time.Now())
+		} else {
+			key, val, err = envelope.Raw(ev)
+		}
 		if err != nil {
 			return nil, err
 		}
@@ -345,6 +360,10 @@ func (p *pipeline) records(b source.Batch) ([]*kgo.Record, error) {
 			return nil, fatalf("event for %s _id %s is %d bytes, over the %d byte limit", coll, key, n, maxRecordBytes)
 		}
 		recs = append(recs, &kgo.Record{Topic: p.topic(coll), Key: key, Value: val})
+		if op, _ := ev.Lookup("operationType").StringValueOK(); op == "delete" && p.cfg.Format == "debezium" && *p.cfg.Debezium.Tombstones {
+			// A tombstone lets log compaction drop the deleted document's records.
+			recs = append(recs, &kgo.Record{Topic: p.topic(coll), Key: key})
+		}
 	}
 	off, err := offsets.Record(p.cfg.ID, offsets.State{Token: b.Token}, time.Now())
 	if err != nil {

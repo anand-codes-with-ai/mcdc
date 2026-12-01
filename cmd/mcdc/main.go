@@ -41,6 +41,7 @@ func main() {
 		return
 	}
 
+	pipeline.Version = version
 	log := slog.New(slog.NewTextHandler(os.Stderr, nil))
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
