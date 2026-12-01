@@ -68,23 +68,24 @@ MongoDB change stream --> mcdc --> data topic(s)
 Sources: Debezium 3.7 MongoDB connector docs, franz-go kgo v1.22.3 / kadm v1.20.0
 docs, MongoDB manual (change streams).
 
-### Debezium envelope
-- Key: `{"id": "<_id as Extended JSON strict string>"}` (int 1234 -> `"1234"`,
-  string -> `"\"1234\""`, ObjectId -> `"{\"$oid\" : \"...\"}"`).
-- Value payload: `op` (c/u/d/r), `ts_ms`/`ts_us`/`ts_ns` (processing time),
-  `before`/`after` as JSON *strings*, `updateDescription` {updatedFields (string),
-  removedFields, truncatedArrays} on updates, `source` {version, connector,
-  name, ts_ms/ts_us/ts_ns (change time), snapshot, db, rs, collection, ord,
-  lsid, txnNumber}.
-- Default `json.serialization.mode=legacy`: documents as Extended JSON v1 strict,
-  `updatedFields` as v2 relaxed.
-- Tombstone (same key, null value) after each delete, on by default.
-- Optional `{schema, payload}` wrapper (Kafka Connect JsonConverter style),
-  configurable, default on.
-- Topic naming: `<prefix>.<db>.<collection>`.
-- Debezium docs are internally inconsistent (old vs new capture.mode options,
-  duplicate `ts_ms` in examples). Golden files MUST be captured from a real,
-  pinned Debezium run against the same MongoDB, never hand-written.
+### Debezium envelope (verified against captured Debezium 3.7.1.Final events)
+- Captured with test/golden/capture.sh; envelope tests pair each Debezium
+  record with mcdc's raw event for the same change. Docs describe newer
+  versions (e.g. capture.mode.pre.image, json.serialization.mode docs, `rs`,
+  `h`, resume_token) and are NOT what 3.7.1 emits.
+- 3.7.1 settings: `capture.mode` change_streams | change_streams_update_full
+  (default) | ..._with_pre_image variants; json.serialization.mode legacy.
+- Payload fields: before, after, updateDescription, source, op, ts_ms,
+  transaction. Source: version, connector, name, ts_ms, snapshot (string
+  enum "true"/"last"/"false"), db, sequence, ts_us, ts_ns, collection, ord,
+  lsid, txnNumber, wallTime. Change events: source.ts_ms = wallTime ms,
+  ord = clusterTime increment. Reads: ord -1, processing time.
+- replace is op "u" with updateDescription null; removedFields/truncatedArrays
+  null when empty; tombstone after each delete.
+- JSON strings follow the Java driver: after/before/lsid strict v1 with ","
+  separators; updatedFields relaxed v2 with ", "; key id relaxed with ",".
+  Names are followed by ": ". Doubles = Java Double.toString with "E+".
+  Escapes = Java (UTF-16 surrogates, lowercase hex). See envelope/javajson.go.
 
 ### Kafka transactions (franz-go)
 - Startup order: new transactional client per run, commit a marker record
@@ -122,7 +123,9 @@ docs, MongoDB manual (change streams).
 
 ### Snapshot (verified 2026-11-29 with probes against MongoDB 7.0)
 - Snapshot session (`SetSnapshot(true)`): `SnapshotTime()` is set after the
-  first read, even of an empty collection. Resume with `SetSnapshotTime(T)`.
+  first read of an existing (even empty) collection, but NOT for a collection
+  that does not exist. So mcdc picks T from `hello` lastWrite.majorityOpTime
+  and opens the session with `SetSnapshotTime(T)`.
 - A snapshot at T includes the write at exactly T, and a stream with
   `startAtOperationTime = T` returns it too: start the stream at T+1.
 - `find().hint({_id:1}).min({_id: last})` works inside snapshot sessions

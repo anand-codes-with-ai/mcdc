@@ -2,7 +2,7 @@
 
 Lightweight MongoDB to Kafka/Redpanda change data capture in a single Go binary.
 
-> **Status: early development (milestone 4a of 5). Exactly-once raw mode with initial snapshot; no Debezium format or metrics yet. Not production ready.**
+> **Status: early development (milestone 4 of 5). Exactly-once, initial snapshot, Debezium and raw formats; no metrics yet. Not production ready.**
 
 Goals for v0.1:
 
@@ -60,6 +60,46 @@ existing documents of its collections, as events with `operationType: "read"`
   again when its resume point has left the oplog. Consumers then receive read
   events for every document again. The default, `fail`, stops mcdc.
 - Collections added to the config later are not snapshotted.
+
+## Event formats
+
+### `format: debezium` (default)
+
+Events match the Debezium MongoDB connector **3.7.1.Final** with its
+defaults (`capture.mode: change_streams_update_full`,
+`json.serialization.mode: legacy`, `tombstones.on.delete: true`) behind Kafka
+Connect's `JsonConverter`, so existing Debezium consumers keep working:
+
+- Same topics (`<topic_prefix>.<database>.<collection>`), key
+  (`{"id": "<_id>"}`), envelope (`op` `r`/`c`/`u`/`d`, `before`, `after`,
+  `updateDescription`, `source`, `ts_ms`) and schemas.
+- `after`, `before`, `updatedFields` and the key `id` are JSON strings in the
+  Java driver's format; mcdc produces them byte for byte.
+- A tombstone (null value) follows each delete (`debezium.tombstones`).
+- `debezium.schemas: false` drops the `{schema, payload}` wrapper, like
+  `value.converter.schemas.enable=false`.
+
+This is checked against events captured from a real Debezium 3.7.1.Final run
+on the same writes (`test/golden/capture.sh`), not against the docs, which
+describe newer versions in places.
+
+Known differences:
+
+- `source.version` is `mcdc-<version>`.
+- `images: pre_post` gives `after` as MongoDB's post-image. Debezium 3.7.1
+  (`change_streams_update_full_with_pre_image`) looks the document up instead.
+- No transaction metadata topic (`transaction` is always null) and no heartbeat
+  topic.
+- Only the `legacy` JSON serialization mode.
+- If the last configured collection is empty, no snapshot event carries
+  `snapshot: "last"`.
+- `_id`s of type binary or regex are written in the relaxed forms that
+  updatedFields uses; Debezium's form for them was not captured.
+
+### `format: raw`
+
+The change stream event as canonical Extended JSON, keyed by
+`{"_id": ...}`. Snapshot documents use `operationType: "read"`.
 
 ## Load and scaling
 
