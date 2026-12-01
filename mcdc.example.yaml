@@ -13,6 +13,7 @@ pipelines:
       schemas: true            # wrap events in {schema, payload}
       tombstones: true         # null-value record after each delete
     images: auto               # auto | pre_post | update_lookup
+    snapshot: initial          # initial | never: copy existing documents before streaming
     on_history_lost: fail      # fail | resnapshot
     on_oversize: fail          # fail | dlq
     # dlq_topic: shop.dlq      # required when on_oversize is dlq

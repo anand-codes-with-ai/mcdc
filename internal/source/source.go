@@ -39,10 +39,15 @@ func Images(ctx context.Context, db *mongo.Database, collections []string, image
 	return "update_lookup", nil
 }
 
+// Start is where a stream starts: after Token, else at At, else now.
+type Start struct {
+	Token bson.Raw
+	At    *bson.Timestamp
+}
+
 // Open starts one database-level change stream for the given collections,
-// filtered to document changes plus invalidate. With a nil token it starts
-// from now.
-func Open(ctx context.Context, db *mongo.Database, collections []string, images string, token bson.Raw, maxAwait time.Duration) (*mongo.ChangeStream, error) {
+// filtered to document changes plus invalidate.
+func Open(ctx context.Context, db *mongo.Database, collections []string, images string, start Start, maxAwait time.Duration) (*mongo.ChangeStream, error) {
 	// invalidate must pass the filter: if $match drops it, the server just
 	// closes the cursor and the caller cannot tell why.
 	pipeline := mongo.Pipeline{{{Key: "$match", Value: bson.D{{Key: "$or", Value: bson.A{
@@ -61,8 +66,11 @@ func Open(ctx context.Context, db *mongo.Database, collections []string, images 
 	default:
 		return nil, fmt.Errorf("unknown images mode %q", images)
 	}
-	if token != nil {
-		opts.SetStartAfter(token)
+	switch {
+	case start.Token != nil:
+		opts.SetStartAfter(start.Token)
+	case start.At != nil:
+		opts.SetStartAtOperationTime(start.At)
 	}
 	return db.Watch(ctx, pipeline, opts)
 }
@@ -114,6 +122,23 @@ func Read(ctx context.Context, cs *mongo.ChangeStream, lim Limits) (Batch, error
 	}
 	b.Token = append(bson.Raw(nil), cs.ResumeToken()...)
 	return b, nil
+}
+
+// IsSnapshotTooOld reports whether err means a point-in-time read is past
+// MongoDB's snapshot history window (SnapshotTooOld 239, SnapshotUnavailable
+// 246).
+func IsSnapshotTooOld(err error) bool {
+	var se mongo.ServerError
+	return errors.As(err, &se) && (se.HasErrorCode(239) || se.HasErrorCode(246))
+}
+
+// After returns the timestamp right after t. A stream started at After(T)
+// skips the write at T, which a snapshot at T already contains.
+func After(t bson.Timestamp) bson.Timestamp {
+	if t.I == ^uint32(0) {
+		return bson.Timestamp{T: t.T + 1}
+	}
+	return bson.Timestamp{T: t.T, I: t.I + 1}
 }
 
 // IsHistoryLost reports whether err means the resume point fell off the oplog.

@@ -50,6 +50,6 @@ jobs:
         with:
           go-version: stable
       - run: docker compose -f deploy/docker-compose.yml up -d --wait
-      - run: go test -tags chaos -v -timeout 20m ./test/chaos/
+      - run: go test -tags chaos -v -timeout 30m ./test/chaos/
       - if: failure()
         run: docker compose -f deploy/docker-compose.yml logs

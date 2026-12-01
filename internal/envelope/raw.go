@@ -26,3 +26,23 @@ func Raw(ev bson.Raw) (key, value []byte, err error) {
 	}
 	return key, value, nil
 }
+
+// RawRead encodes a snapshot document in raw mode, shaped like a change event
+// with operationType "read" (not a MongoDB operation type: mcdc's own, like
+// Debezium's op "r").
+func RawRead(db, coll string, doc bson.Raw) (key, value []byte, err error) {
+	id, err := doc.LookupErr("_id")
+	if err != nil {
+		return nil, nil, errors.New("document has no _id")
+	}
+	ev, err := bson.Marshal(bson.D{
+		{Key: "operationType", Value: "read"},
+		{Key: "ns", Value: bson.D{{Key: "db", Value: db}, {Key: "coll", Value: coll}}},
+		{Key: "documentKey", Value: bson.D{{Key: "_id", Value: id}}},
+		{Key: "fullDocument", Value: doc},
+	})
+	if err != nil {
+		return nil, nil, err
+	}
+	return Raw(ev)
+}

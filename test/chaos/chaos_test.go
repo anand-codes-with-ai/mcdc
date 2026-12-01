@@ -47,7 +47,8 @@ func TestMain(m *testing.M) {
 		panic(err)
 	}
 	bin = filepath.Join(dir, "mcdc")
-	build := exec.Command("go", "build", "-o", bin, "github.com/anand-codes-with-ai/mcdc/cmd/mcdc")
+	// -tags chaos enables the crash point (MCDC_CRASH_BEFORE_COMMIT).
+	build := exec.Command("go", "build", "-tags", "chaos", "-o", bin, "github.com/anand-codes-with-ai/mcdc/cmd/mcdc")
 	build.Stdout, build.Stderr = os.Stdout, os.Stderr
 	if err := build.Run(); err != nil {
 		panic(err)
@@ -76,7 +77,13 @@ type setup struct {
 
 func newSetup(t *testing.T, colls ...string) *setup {
 	t.Helper()
-	id := fmt.Sprintf("%s-%d", strings.ToLower(t.Name()), time.Now().UnixNano())
+	return newSetupWith(t, "", colls...)
+}
+
+// newSetupWith is newSetup with extra pipeline config lines (4-space indented).
+func newSetupWith(t *testing.T, extra string, colls ...string) *setup {
+	t.Helper()
+	id := fmt.Sprintf("%s-%d", strings.ReplaceAll(strings.ToLower(t.Name()), "/", "-"), time.Now().UnixNano())
 	s := &setup{t: t, id: id, db: "db" + strconv.FormatInt(time.Now().UnixNano(), 10), colls: colls}
 
 	mc, err := mongo.Connect(options.Client().ApplyURI(mongoURI))
@@ -90,10 +97,17 @@ func newSetup(t *testing.T, colls ...string) *setup {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer kc.Close()
-	if _, err := kadm.NewClient(kc).CreateTopics(context.Background(), partitions, 1, nil, s.topics()...); err != nil {
+	t.Cleanup(kc.Close)
+	adm := kadm.NewClient(kc)
+	resp, err := adm.CreateTopics(context.Background(), partitions, 1, nil, s.topics()...)
+	if err == nil {
+		err = resp.Error()
+	}
+	if err != nil {
 		t.Fatal(err)
 	}
+	// A dev-mode Redpanda has a small partition budget: clean up.
+	t.Cleanup(func() { adm.DeleteTopics(context.Background(), s.topics()...) })
 
 	dir := t.TempDir()
 	s.cfg = filepath.Join(dir, "mcdc.yaml")
@@ -102,7 +116,7 @@ func newSetup(t *testing.T, colls ...string) *setup {
     mongo: {uri: %q, database: %s, collections: [%s]}
     kafka: {brokers: [%q], topic_prefix: %s}
     format: raw
-`, id, mongoURI, s.db, strings.Join(colls, ", "), broker, id)
+%s`, id, mongoURI, s.db, strings.Join(colls, ", "), broker, id, extra)
 	if err := os.WriteFile(s.cfg, []byte(cfg), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -128,7 +142,15 @@ type proc struct {
 
 func (s *setup) start() *proc {
 	s.t.Helper()
+	return s.startCrashingAt(0)
+}
+
+// startCrashingAt starts mcdc so that it kills itself on its nth commit,
+// between produce and commit (0: never).
+func (s *setup) startCrashingAt(n int) *proc {
+	s.t.Helper()
 	cmd := exec.Command(bin, "-config", s.cfg)
+	cmd.Env = append(os.Environ(), fmt.Sprintf("MCDC_CRASH_BEFORE_COMMIT=%d", n))
 	cmd.Stdout, cmd.Stderr = s.log, s.log
 	if err := cmd.Start(); err != nil {
 		s.t.Fatal(err)
@@ -388,11 +410,29 @@ func TestChaosKill9(t *testing.T) {
 		}()
 	}
 
-	// Kill at random points 0.1s to 3s after each start.
-	for range kills {
-		time.Sleep(time.Duration(100+rand.IntN(2900)) * time.Millisecond)
-		s.kill(p)
-		p = s.start()
+	// Half the restarts: kill -9 at a random point 0.1s to 3s after start.
+	// The other half: mcdc kills itself between produce and commit of a
+	// random transaction, so some kills always land inside a transaction.
+	external, injected := 0, 0
+	for i := range kills {
+		if i%2 == 0 {
+			time.Sleep(time.Duration(100+rand.IntN(2900)) * time.Millisecond)
+			s.kill(p)
+			external++
+		} else {
+			select {
+			case <-p.done:
+				injected++
+			case <-time.After(30 * time.Second):
+				s.kill(p)
+				external++
+			}
+		}
+		if i%2 == 0 {
+			p = s.startCrashingAt(2 + rand.IntN(20))
+		} else {
+			p = s.start()
+		}
 	}
 	close(stopWriting)
 	wg.Wait()
@@ -408,11 +448,14 @@ func TestChaosKill9(t *testing.T) {
 
 	lost, dup, reordered := compare(t, want, got)
 	aborted := uncommittedRecords - committedRecords
-	t.Logf("CHAOS RESULT: mutations=%d kills=%d lost=%d duplicated=%d reordered_docs=%d "+
-		"aborted_records_seen_by_read_uncommitted=%d write_time=%s",
-		total, kills, lost, dup, reordered, aborted, writeTime.Round(time.Second))
-	if aborted == 0 {
-		t.Log("warning: no aborted records seen; the kills may not have hit open transactions")
+	t.Logf("CHAOS RESULT: mutations=%d kills=%d (random=%d, between_produce_and_commit=%d) lost=%d duplicated=%d "+
+		"reordered_docs=%d aborted_records_seen_by_read_uncommitted=%d write_time=%s",
+		total, external+injected, external, injected, lost, dup, reordered, aborted, writeTime.Round(time.Second))
+	if injected == 0 || aborted == 0 {
+		t.Errorf("no kill landed inside a transaction (injected=%d, aborted records=%d)", injected, aborted)
+	}
+	if os.Getenv("MCDC_CHAOS_DEBUG") != "" {
+		t.Log(s.logText())
 	}
 }
 

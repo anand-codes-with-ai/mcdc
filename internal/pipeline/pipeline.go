@@ -170,24 +170,53 @@ func (p *pipeline) runOnce(ctx context.Context) (progressed bool, err error) {
 	if err := p.commit(ctx, kc, []*kgo.Record{marker}); err != nil {
 		return false, fmt.Errorf("startup transaction: %w", err)
 	}
-	token, err := offsets.Load(ctx, p.cfg.Kafka.Brokers, p.cfg.ID, marker.Offset)
+	st, err := offsets.Load(ctx, p.cfg.Kafka.Brokers, p.cfg.ID, marker.Offset)
 	if err != nil {
 		return false, err
+	}
+	if st == nil {
+		if p.cfg.Snapshot == "initial" {
+			st = &offsets.State{Snapshot: &offsets.Snapshot{PointInTime: true}}
+		} else {
+			st = &offsets.State{}
+			p.log.Warn("no committed offset and snapshot: never: streaming from now")
+		}
+	}
+	if st.Snapshot != nil {
+		next, err := p.snapshot(ctx, kc, st.Snapshot)
+		if err != nil {
+			return progressed, p.classify(err)
+		}
+		st, progressed = &next, true
 	}
 
+	err = p.stream(ctx, kc, source.Start{Token: st.Token, At: st.StartAt}, &progressed)
+	if source.IsHistoryLost(err) && p.cfg.OnHistoryLost == "resnapshot" {
+		p.log.Warn("resume point is no longer in the oplog (ChangeStreamHistoryLost): resetting the offset and snapshotting again", "err", err)
+		cctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), commitTimeout)
+		defer cancel()
+		if err := p.commit(cctx, kc, []*kgo.Record{offsets.Reset(p.cfg.ID)}); err != nil {
+			return progressed, err
+		}
+		return progressed, errors.New("offset reset for a new snapshot")
+	}
+	return progressed, p.classify(err)
+}
+
+// stream reads the change stream from start and commits each batch with its
+// resume token. It sets *progressed after each commit.
+func (p *pipeline) stream(ctx context.Context, kc *kgo.Client, start source.Start, progressed *bool) error {
 	images, err := source.Images(ctx, p.db, p.cfg.Mongo.Collections, p.cfg.Images)
 	if err != nil {
-		return false, err
+		return err
 	}
-	if token == nil {
-		p.log.Warn("no committed offset: starting from now (initial snapshot is not implemented yet)")
-	}
-	cs, err := source.Open(ctx, p.db, p.cfg.Mongo.Collections, images, token, batchMaxWait)
+	cs, err := source.Open(ctx, p.db, p.cfg.Mongo.Collections, images, start, batchMaxWait)
 	if err != nil {
-		return false, p.classify(err)
+		return err
 	}
 	defer cs.Close(context.WithoutCancel(ctx))
-	p.log.Info("streaming", "images", images, "resumed", token != nil, "transactional_id", TransactionalID(p.cfg.ID))
+	p.log.Info("streaming", "images", images, "resumed", start.Token != nil, "after_snapshot", start.At != nil,
+		"transactional_id", TransactionalID(p.cfg.ID))
 
 	// Read ahead: the next batch is read from Mongo while the current one is
 	// encoded and committed, so a burst is not limited by the sum of both.
@@ -202,19 +231,19 @@ func (p *pipeline) runOnce(ctx context.Context) (progressed bool, err error) {
 	}()
 	go readBatches(rctx, cs, batches)
 
-	saved, savedAt := token, time.Now()
+	saved, savedAt := start.Token, time.Now()
 	prog := progress{since: time.Now()}
 	for r := range batches {
 		b, err := r.batch, r.err
 		if err != nil {
-			return progressed, p.classify(err)
+			return err
 		}
 		if len(b.Events) == 0 && (b.Token == nil || bytes.Equal(b.Token, saved) || time.Since(savedAt) < heartbeat) {
 			continue
 		}
 		recs, err := p.records(b)
 		if err != nil {
-			return progressed, err
+			return err
 		}
 		// Finish the batch even during shutdown: an aborted batch is replayed
 		// on restart, so this only saves work.
@@ -222,15 +251,15 @@ func (p *pipeline) runOnce(ctx context.Context) (progressed bool, err error) {
 		err = p.commit(cctx, kc, recs)
 		cancel()
 		if err != nil {
-			return progressed, err
+			return err
 		}
-		saved, savedAt, progressed = b.Token, time.Now(), true
+		saved, savedAt, *progressed = b.Token, time.Now(), true
 		prog.add(p.log, b.Events)
 		if ctx.Err() != nil {
-			return progressed, ctx.Err()
+			return ctx.Err()
 		}
 	}
-	return progressed, ctx.Err()
+	return ctx.Err()
 }
 
 type readResult struct {
@@ -269,6 +298,7 @@ func (p *pipeline) commit(ctx context.Context, kc *kgo.Client, recs []*kgo.Recor
 		abort(ctx, kc)
 		return kafkaErr("produce", err)
 	}
+	crashPoint()
 	if err := kc.EndTransaction(ctx, kgo.TryCommit); err != nil {
 		// The outcome may be unknown. That is safe: the next run fences this
 		// producer and reads what was actually committed.
@@ -316,7 +346,7 @@ func (p *pipeline) records(b source.Batch) ([]*kgo.Record, error) {
 		}
 		recs = append(recs, &kgo.Record{Topic: p.topic(coll), Key: key, Value: val})
 	}
-	off, err := offsets.Record(p.cfg.ID, b.Token, time.Now())
+	off, err := offsets.Record(p.cfg.ID, offsets.State{Token: b.Token}, time.Now())
 	if err != nil {
 		return nil, err
 	}
@@ -324,6 +354,9 @@ func (p *pipeline) records(b source.Batch) ([]*kgo.Record, error) {
 }
 
 func (p *pipeline) classify(err error) error {
+	if err == nil {
+		return nil
+	}
 	if source.IsHistoryLost(err) {
 		return &Fatal{fmt.Errorf("committed resume token is no longer in the oplog (ChangeStreamHistoryLost); "+
 			"delete the offset for pipeline %q to restart from now, or re-snapshot: %w", p.cfg.ID, err)}

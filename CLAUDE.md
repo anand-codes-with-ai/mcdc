@@ -120,6 +120,21 @@ docs, MongoDB manual (change streams).
 - `updateLookup` returns the current document, not the state at change time.
   Document this.
 
+### Snapshot (verified 2026-11-29 with probes against MongoDB 7.0)
+- Snapshot session (`SetSnapshot(true)`): `SnapshotTime()` is set after the
+  first read, even of an empty collection. Resume with `SetSnapshotTime(T)`.
+- A snapshot at T includes the write at exactly T, and a stream with
+  `startAtOperationTime = T` returns it too: start the stream at T+1.
+- `find().hint({_id:1}).min({_id: last})` works inside snapshot sessions
+  across mixed _id types; `min` is inclusive. `$gt` would skip other types.
+- `SnapshotTooOld` (239) / `SnapshotUnavailable` (246): history window ran out.
+  MongoDB drops history only while its clock moves (writes happening).
+- `ChangeStreamHistoryLost` (286) needs a truncated oplog. An oplog still
+  starting at "initiating set" accepts any old start time. Tests must shrink
+  (`replSetResizeOplog`, min 990 MB) and roll it.
+- Dev-mode Redpanda has a small partition budget: tests delete their topics,
+  and must check `CreateTopics` per-topic errors.
+
 ## Explicit non-goals for v0.1
 - Sharded clusters
 - Avro / Schema Registry (later)

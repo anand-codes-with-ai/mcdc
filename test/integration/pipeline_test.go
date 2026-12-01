@@ -3,13 +3,16 @@
 package integration
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"os"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -30,6 +33,24 @@ type env struct {
 	db    *mongo.Database
 	adm   *kadm.Client
 	probe int
+	logs  syncBuffer // pipeline log output, also copied to stderr
+}
+
+type syncBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *syncBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *syncBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
 }
 
 func newEnv(t *testing.T, collections ...string) *env {
@@ -40,7 +61,7 @@ func newEnv(t *testing.T, collections ...string) *env {
 // newEnvOn is newEnv against other Kafka brokers, such as a kfake cluster.
 func newEnvOn(t *testing.T, brokers []string, collections ...string) *env {
 	t.Helper()
-	name := fmt.Sprintf("%s-%d", strings.ToLower(t.Name()), time.Now().UnixNano())
+	name := fmt.Sprintf("%s-%d", strings.ReplaceAll(strings.ToLower(t.Name()), "/", "-"), time.Now().UnixNano())
 	mc, err := mongo.Connect(options.Client().ApplyURI(mongoURI))
 	if err != nil {
 		t.Fatal(err)
@@ -60,6 +81,7 @@ func newEnvOn(t *testing.T, brokers []string, collections ...string) *env {
 		Images:        "auto",
 		OnHistoryLost: "fail",
 		OnOversize:    "fail",
+		Snapshot:      "initial",
 	}
 	return &env{t: t, cfg: cfg, db: mc.Database(cfg.Mongo.Database), adm: kadm.NewClient(kc)}
 }
@@ -68,13 +90,22 @@ func (e *env) topic(coll string) string {
 	return e.cfg.Kafka.TopicPrefix + "." + e.cfg.Mongo.Database + "." + coll
 }
 
+// createTopics creates the data topics and deletes them when the test ends:
+// a dev-mode Redpanda has a small partition budget.
 func (e *env) createTopics() {
 	e.t.Helper()
-	for _, c := range e.cfg.Mongo.Collections {
-		if _, err := e.adm.CreateTopic(context.Background(), 3, 1, nil, e.topic(c)); err != nil {
-			e.t.Fatal(err)
-		}
+	topics := make([]string, len(e.cfg.Mongo.Collections))
+	for i, c := range e.cfg.Mongo.Collections {
+		topics[i] = e.topic(c)
 	}
+	resp, err := e.adm.CreateTopics(context.Background(), 3, 1, nil, topics...)
+	if err == nil {
+		err = resp.Error()
+	}
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	e.t.Cleanup(func() { e.adm.DeleteTopics(context.Background(), topics...) })
 }
 
 // run is a pipeline running in the background.
@@ -88,7 +119,7 @@ func (e *env) start() *run {
 	ctx, cancel := context.WithCancel(context.Background())
 	r := &run{cancel: cancel, done: make(chan struct{})}
 	go func() {
-		r.err = pipeline.Run(ctx, e.cfg, slog.New(slog.NewTextHandler(os.Stderr, nil)))
+		r.err = pipeline.Run(ctx, e.cfg, slog.New(slog.NewTextHandler(io.MultiWriter(os.Stderr, &e.logs), nil)))
 		close(r.done)
 	}()
 	return r

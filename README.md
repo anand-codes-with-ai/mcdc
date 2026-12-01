@@ -2,7 +2,7 @@
 
 Lightweight MongoDB to Kafka/Redpanda change data capture in a single Go binary.
 
-> **Status: early development (milestone 3 of 5). Exactly-once raw mode; no snapshot, no metrics yet. Not production ready.**
+> **Status: early development (milestone 4a of 5). Exactly-once raw mode with initial snapshot; no Debezium format or metrics yet. Not production ready.**
 
 Goals for v0.1:
 
@@ -25,12 +25,41 @@ restart resumes from the last committed token.
 - One MongoDB transaction can be split across several Kafka transactions.
 - Run one mcdc instance per pipeline. A second instance fences the first,
   which stops with an error.
-- With no committed offset, a pipeline starts from "now" (no initial snapshot
-  yet).
 
-The chaos test (`test/chaos`) kills mcdc with `kill -9` 25 times while writers
-keep MongoDB busy, then checks that every mutation arrived exactly once and in
-order per document.
+The chaos tests (`test/chaos`) check this by killing mcdc with SIGKILL while
+writers keep MongoDB busy: at random moments, and inside transactions (a
+chaos-only build of mcdc kills itself between producing a batch and
+committing it). A `read_committed` consumer must then see every mutation
+exactly once and in order per document. Another chaos test kills mcdc during
+a 200,000-document snapshot.
+
+## Initial snapshot
+
+With `snapshot: initial` (the default), a new pipeline first copies the
+existing documents of its collections, as events with `operationType: "read"`
+(mcdc's own type, like Debezium's `op: "r"`), then streams changes.
+
+- **Point in time.** mcdc reads every collection from one MongoDB snapshot at
+  cluster time T, and starts the change stream right after T. Each change is
+  then delivered exactly once: either inside a document's read event or as a
+  change event, never both.
+- **Resumable.** Snapshot progress is committed with the read events in the
+  same Kafka transaction. After a crash the snapshot continues from the last
+  committed document, with no duplicates.
+- **Long snapshots.** MongoDB keeps snapshot history only for
+  `minSnapshotHistoryWindowInSeconds` (300 s by default). If the snapshot
+  takes longer, mcdc logs a warning and continues with ordinary reads. Then a
+  document changed during the snapshot can appear in its read event *and* in
+  change events after it. The final state per `_id` is still correct, because
+  every change after T is replayed in order. Raise the window for exact
+  snapshots of large collections (it costs disk), or accept this.
+- **Oplog.** The oplog must still contain T when the snapshot ends, or the
+  stream cannot start (`ChangeStreamHistoryLost`).
+- `snapshot: never` starts streaming from "now" with no copy.
+- `on_history_lost: resnapshot` deletes the pipeline's offset and snapshots
+  again when its resume point has left the oplog. Consumers then receive read
+  events for every document again. The default, `fail`, stops mcdc.
+- Collections added to the config later are not snapshotted.
 
 ## Load and scaling
 
