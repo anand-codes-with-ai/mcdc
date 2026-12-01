@@ -7,9 +7,12 @@ Debezium-compatible event envelope.
 
 ## Positioning (keep README honest)
 - Debezium / MongoDB Kafka Connector: require a Kafka Connect (JVM) cluster.
+  Debezium Server runs the Debezium connector standalone (one JVM process,
+  Kafka sink, own offset store); Red Hat's build calls it a developer preview.
 - Redpanda Connect `mongodb_cdc`: single Go binary, but CDC inputs require a paid
   Enterprise license when self-managed; checkpoints via an external cache (e.g. Redis).
-- Conduit Mongo connector: requires the Conduit platform; negligible adoption.
+- Conduit Mongo connector: requires the Conduit platform.
+- README makes no claims about other tools' delivery guarantees (unverified).
 - mcdc: free, one binary, one YAML file, exactly-once into Kafka, drop-in for
   Debezium consumers.
 
