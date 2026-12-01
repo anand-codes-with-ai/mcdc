@@ -18,6 +18,7 @@ package pipeline
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -48,9 +49,9 @@ const (
 	batchMaxWait   = 100 * time.Millisecond
 	heartbeat      = 10 * time.Second
 	progressEvery  = 30 * time.Second
-	// maxRecordBytes stays under franz-go's default ProducerBatchMaxBytes
-	// (1,000,012) and the common 1 MiB broker limit.
-	maxRecordBytes = 1_000_000
+	// recordOverhead is room for Kafka's record and batch framing: a record
+	// that passes the size check also fits in a batch of max_record_bytes.
+	recordOverhead = 256
 	backoffMin     = time.Second
 	backoffMax     = 30 * time.Second
 	commitTimeout  = 30 * time.Second
@@ -137,6 +138,9 @@ func (p *pipeline) checkTopics(ctx context.Context) error {
 	for i, c := range p.cfg.Mongo.Collections {
 		topics[i] = p.topic(c)
 	}
+	if p.cfg.OnOversize == "dlq" {
+		topics = append(topics, p.cfg.DLQTopic)
+	}
 	details, err := p.adm.ListTopics(ctx, topics...)
 	if err != nil {
 		return fmt.Errorf("list topics: %w", err)
@@ -169,6 +173,8 @@ func (p *pipeline) runOnce(ctx context.Context) (progressed bool, err error) {
 	kc, err := kgo.NewClient(
 		kgo.SeedBrokers(p.cfg.Kafka.Brokers...),
 		kgo.TransactionalID(TransactionalID(p.cfg.ID)),
+		// Batches must fit the broker's limit, which is what max_record_bytes is.
+		kgo.ProducerBatchMaxBytes(int32(p.cfg.Kafka.MaxRecordBytes)),
 		// ProduceSync hands over a whole batch at once, so lingering only
 		// adds latency to every transaction (franz-go defaults to 10ms).
 		kgo.ProducerLinger(0),
@@ -371,11 +377,14 @@ func (p *pipeline) records(b source.Batch) ([]*kgo.Record, error) {
 		if err != nil {
 			return nil, err
 		}
-		if n := len(key) + len(val); n > maxRecordBytes {
-			return nil, fatalf("event for %s _id %s is %d bytes, over the %d byte limit", coll, key, n, maxRecordBytes)
+		op, _ := ev.Lookup("operationType").StringValueOK()
+		t, i, _ := ev.Lookup("clusterTime").TimestampOK()
+		rec, err := p.dataRecord(coll, op, &bson.Timestamp{T: t, I: i}, key, val)
+		if err != nil {
+			return nil, err
 		}
-		recs = append(recs, &kgo.Record{Topic: p.topic(coll), Key: key, Value: val})
-		if op, _ := ev.Lookup("operationType").StringValueOK(); op == "delete" && p.cfg.Format == "debezium" && *p.cfg.Debezium.Tombstones {
+		recs = append(recs, rec)
+		if op == "delete" && p.cfg.Format == "debezium" && *p.cfg.Debezium.Tombstones {
 			// A tombstone lets log compaction drop the deleted document's records.
 			recs = append(recs, &kgo.Record{Topic: p.topic(coll), Key: key})
 		}
@@ -385,6 +394,54 @@ func (p *pipeline) records(b source.Batch) ([]*kgo.Record, error) {
 		return nil, err
 	}
 	return append(recs, off), nil
+}
+
+// dlqValue is the record sent to dlq_topic in place of an event too large for
+// Kafka. It names the document; the event itself is what did not fit.
+type dlqValue struct {
+	Pipeline    string   `json:"pipeline"`
+	Database    string   `json:"database"`
+	Collection  string   `json:"collection"`
+	Operation   string   `json:"operation"`
+	Key         string   `json:"key"`
+	ClusterTime *dlqTime `json:"cluster_time,omitempty"`
+	Bytes       int      `json:"bytes"`
+	Limit       int      `json:"limit"`
+	Reason      string   `json:"reason"`
+}
+
+type dlqTime struct {
+	T uint32 `json:"t"`
+	I uint32 `json:"i"`
+}
+
+// dataRecord returns the record for an encoded event. If it does not fit in
+// max_record_bytes it either fails (on_oversize: fail) or returns a small
+// record for dlq_topic instead, committed in the same transaction.
+// clusterTime is nil for snapshot reads.
+func (p *pipeline) dataRecord(coll, op string, clusterTime *bson.Timestamp, key, val []byte) (*kgo.Record, error) {
+	n, limit := len(key)+len(val), p.cfg.Kafka.MaxRecordBytes
+	if n+recordOverhead <= limit {
+		return &kgo.Record{Topic: p.topic(coll), Key: key, Value: val}, nil
+	}
+	if p.cfg.OnOversize != "dlq" {
+		return nil, fatalf("%s event in %s for key %s is %d bytes, over kafka.max_record_bytes (%d) minus %d bytes of framing; "+
+			"raise the limit or set on_oversize: dlq", op, coll, key, n, limit, recordOverhead)
+	}
+	dv := dlqValue{
+		Pipeline: p.cfg.ID, Database: p.cfg.Mongo.Database, Collection: coll, Operation: op, Key: string(key),
+		Bytes: n, Limit: limit, Reason: "event larger than kafka.max_record_bytes",
+	}
+	if clusterTime != nil {
+		dv.ClusterTime = &dlqTime{clusterTime.T, clusterTime.I}
+	}
+	v, err := json.Marshal(dv)
+	if err != nil {
+		return nil, err
+	}
+	metrics.DLQRecords.WithLabelValues(p.cfg.ID, coll).Inc()
+	p.log.Warn("event too large for Kafka: sent to the DLQ topic", "collection", coll, "op", op, "key", string(key), "bytes", n, "dlq_topic", p.cfg.DLQTopic)
+	return &kgo.Record{Topic: p.cfg.DLQTopic, Key: key, Value: v}, nil
 }
 
 // observe records committed change events in the metrics.

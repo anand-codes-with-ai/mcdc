@@ -45,6 +45,9 @@ type Mongo struct {
 type Kafka struct {
 	Brokers     []string `yaml:"brokers"`
 	TopicPrefix string   `yaml:"topic_prefix"`
+	// MaxRecordBytes is the largest record mcdc produces; set it to the
+	// broker's (or topic's) max message size. Default 1,000,000.
+	MaxRecordBytes int `yaml:"max_record_bytes"`
 }
 
 type Debezium struct {
@@ -88,6 +91,9 @@ func (c *Config) setDefaults() {
 		p.Format = orDefault(p.Format, "debezium")
 		p.Images = orDefault(p.Images, "auto")
 		p.Snapshot = orDefault(p.Snapshot, "initial")
+		if p.Kafka.MaxRecordBytes == 0 {
+			p.Kafka.MaxRecordBytes = 1_000_000
+		}
 		p.OnHistoryLost = orDefault(p.OnHistoryLost, "fail")
 		p.OnOversize = orDefault(p.OnOversize, "fail")
 		if p.Debezium.Schemas == nil {
@@ -144,6 +150,9 @@ func (c *Config) Validate() error {
 		}
 		if p.Kafka.TopicPrefix == "" {
 			bad(at+".kafka.topic_prefix", "required")
+		}
+		if p.Kafka.MaxRecordBytes < 4096 {
+			bad(at+".kafka.max_record_bytes", "%d is too small (minimum 4096)", p.Kafka.MaxRecordBytes)
 		}
 
 		oneOf(bad, at+".format", p.Format, "debezium", "raw")

@@ -36,7 +36,7 @@ func TestDefaults(t *testing.T) {
 	}
 	p := c.Pipelines[0]
 	if c.HTTP.Addr != ":9090" || p.Format != "debezium" || p.Images != "auto" ||
-		p.OnHistoryLost != "fail" || p.OnOversize != "fail" || p.Snapshot != "initial" ||
+		p.OnHistoryLost != "fail" || p.OnOversize != "fail" || p.Snapshot != "initial" || p.Kafka.MaxRecordBytes != 1_000_000 ||
 		!*p.Debezium.Schemas || !*p.Debezium.Tombstones {
 		t.Fatalf("unexpected defaults: %+v http=%+v", p, c.HTTP)
 	}
@@ -75,6 +75,7 @@ func TestInvalid(t *testing.T) {
 			"pipelines[0].format", "pipelines[0].images",
 		}},
 		{"dlq without topic", minimal + "    on_oversize: dlq\n", []string{"pipelines[0].dlq_topic"}},
+		{"tiny max_record_bytes", strings.Replace(minimal, "topic_prefix: pre}", "topic_prefix: pre, max_record_bytes: 100}", 1), []string{"pipelines[0].kafka.max_record_bytes"}},
 		{"bad snapshot", minimal + "    snapshot: sometimes\n", []string{"pipelines[0].snapshot"}},
 		{"resnapshot without snapshot", minimal + "    snapshot: never\n    on_history_lost: resnapshot\n", []string{"resnapshot needs snapshot: initial"}},
 	}

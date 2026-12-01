@@ -353,68 +353,8 @@ func TestChaosKill9(t *testing.T) {
 	p := s.start()
 	s.waitStreaming()
 
-	const writers, docsPerColl, bulk = 4, 2000, 100
-	var (
-		mu   sync.Mutex
-		want = map[string][]string{}
-		wg   sync.WaitGroup
-	)
-	stopWriting := make(chan struct{})
 	start := time.Now()
-	for w := range writers {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			rng := rand.New(rand.NewPCG(uint64(w), uint64(start.UnixNano())))
-			exists, seq := map[string]bool{}, map[string]int32{}
-			local := map[string][]string{}
-			defer func() {
-				mu.Lock()
-				for k, ops := range local {
-					want[k] = ops
-				}
-				mu.Unlock()
-			}()
-			for {
-				select {
-				case <-stopWriting:
-					return
-				default:
-				}
-				coll := s.colls[rng.IntN(len(s.colls))]
-				var models []mongo.WriteModel
-				var ops []func() // expectations, applied only if the bulk write succeeds
-				for range bulk {
-					id := int32(rng.IntN(docsPerColl/writers)*writers + w) // this writer's docs only
-					k := fmt.Sprintf("%s/%d", coll, id)
-					seq[k]++
-					sq := seq[k]
-					switch {
-					case !exists[k]:
-						models = append(models, mongo.NewInsertOneModel().SetDocument(bson.D{{Key: "_id", Value: id}, {Key: "seq", Value: sq}}))
-						ops = append(ops, func() { local[k] = append(local[k], fmt.Sprintf("i%d", sq)) })
-						exists[k] = true
-					case rng.IntN(5) == 0:
-						models = append(models, mongo.NewDeleteOneModel().SetFilter(bson.D{{Key: "_id", Value: id}}))
-						ops = append(ops, func() { local[k] = append(local[k], "d") })
-						exists[k] = false
-					default:
-						models = append(models, mongo.NewUpdateOneModel().SetFilter(bson.D{{Key: "_id", Value: id}}).
-							SetUpdate(bson.D{{Key: "$set", Value: bson.D{{Key: "seq", Value: sq}}}}))
-						ops = append(ops, func() { local[k] = append(local[k], fmt.Sprintf("u%d", sq)) })
-					}
-				}
-				if _, err := s.mdb.Collection(coll).BulkWrite(context.Background(), models, options.BulkWrite().SetOrdered(true)); err != nil {
-					t.Error(err)
-					return
-				}
-				for _, op := range ops {
-					op()
-				}
-				time.Sleep(50 * time.Millisecond)
-			}
-		}()
-	}
+	stopWriters := s.startWriters()
 
 	// Half the restarts: kill -9 at a random point 0.1s to 3s after start.
 	// The other half: mcdc kills itself between produce and commit of a
@@ -440,8 +380,7 @@ func TestChaosKill9(t *testing.T) {
 			p = s.start()
 		}
 	}
-	close(stopWriting)
-	wg.Wait()
+	want := stopWriters()
 	writeTime := time.Since(start)
 
 	total := 0
@@ -598,4 +537,80 @@ func metricSum(body, name string) float64 {
 		}
 	}
 	return sum
+}
+
+// startWriters starts writers that keep MongoDB busy with ordered bulk
+// writes (inserts, $set seq updates, deletes) on their own documents, so
+// the expected ops per document are known. stop ends them and returns the
+// expected ops per "coll/_id".
+func (s *setup) startWriters() (stop func() map[string][]string) {
+	const writers, docsPerColl, bulk = 4, 2000, 100
+	var (
+		mu   sync.Mutex
+		want = map[string][]string{}
+		wg   sync.WaitGroup
+	)
+	stopWriting := make(chan struct{})
+	start := time.Now()
+	t := s.t
+	for w := range writers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			rng := rand.New(rand.NewPCG(uint64(w), uint64(start.UnixNano())))
+			exists, seq := map[string]bool{}, map[string]int32{}
+			local := map[string][]string{}
+			defer func() {
+				mu.Lock()
+				for k, ops := range local {
+					want[k] = ops
+				}
+				mu.Unlock()
+			}()
+			for {
+				select {
+				case <-stopWriting:
+					return
+				default:
+				}
+				coll := s.colls[rng.IntN(len(s.colls))]
+				var models []mongo.WriteModel
+				var ops []func() // expectations, applied only if the bulk write succeeds
+				for range bulk {
+					id := int32(rng.IntN(docsPerColl/writers)*writers + w) // this writer's docs only
+					k := fmt.Sprintf("%s/%d", coll, id)
+					seq[k]++
+					sq := seq[k]
+					switch {
+					case !exists[k]:
+						models = append(models, mongo.NewInsertOneModel().SetDocument(bson.D{{Key: "_id", Value: id}, {Key: "seq", Value: sq}}))
+						ops = append(ops, func() { local[k] = append(local[k], fmt.Sprintf("i%d", sq)) })
+						exists[k] = true
+					case rng.IntN(5) == 0:
+						models = append(models, mongo.NewDeleteOneModel().SetFilter(bson.D{{Key: "_id", Value: id}}))
+						ops = append(ops, func() { local[k] = append(local[k], "d") })
+						exists[k] = false
+					default:
+						models = append(models, mongo.NewUpdateOneModel().SetFilter(bson.D{{Key: "_id", Value: id}}).
+							SetUpdate(bson.D{{Key: "$set", Value: bson.D{{Key: "seq", Value: sq}}}}))
+						ops = append(ops, func() { local[k] = append(local[k], fmt.Sprintf("u%d", sq)) })
+					}
+				}
+				if _, err := s.mdb.Collection(coll).BulkWrite(context.Background(), models, options.BulkWrite().SetOrdered(true)); err != nil {
+					t.Error(err)
+					return
+				}
+				for _, op := range ops {
+					op()
+				}
+				time.Sleep(50 * time.Millisecond)
+			}
+		}()
+	}
+
+	return func() map[string][]string {
+		close(stopWriting)
+		wg.Wait()
+		return want
+	}
 }

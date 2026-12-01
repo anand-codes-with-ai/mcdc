@@ -206,10 +206,11 @@ func (p *pipeline) readRecords(coll string, docs []bson.Raw, next offsets.State,
 		if err != nil {
 			return nil, err
 		}
-		if n := len(key) + len(val); n > maxRecordBytes {
-			return nil, fatalf("document in %s _id %s is %d bytes, over the %d byte limit", coll, key, n, maxRecordBytes)
+		rec, err := p.dataRecord(coll, "read", nil, key, val)
+		if err != nil {
+			return nil, err
 		}
-		recs = append(recs, &kgo.Record{Topic: p.topic(coll), Key: key, Value: val})
+		recs = append(recs, rec)
 	}
 	off, err := offsets.Record(p.cfg.ID, next, time.Now())
 	if err != nil {
