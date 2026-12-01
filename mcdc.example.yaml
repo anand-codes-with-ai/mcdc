@@ -8,6 +8,7 @@ pipelines:
     kafka:
       brokers: ["localhost:19092"]
       topic_prefix: shop       # topics: <topic_prefix>.<database>.<collection>
+      max_record_bytes: 1000000 # your broker's/topic's max message size
     format: debezium           # debezium | raw
     debezium:
       schemas: true            # wrap events in {schema, payload}

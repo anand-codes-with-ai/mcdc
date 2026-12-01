@@ -53,6 +53,10 @@ var (
 		Name: "mcdc_snapshot_documents_total",
 		Help: "Snapshot documents committed to Kafka.",
 	}, []string{"pipeline", "collection"})
+	DLQRecords = f.NewCounterVec(prometheus.CounterOpts{
+		Name: "mcdc_dlq_records_total",
+		Help: "Events too large for Kafka, sent to dlq_topic instead (on_oversize: dlq).",
+	}, []string{"pipeline", "collection"})
 	Restarts = f.NewCounterVec(prometheus.CounterOpts{
 		Name: "mcdc_restarts_total",
 		Help: "Pipeline restarts after an error (each restarts from the committed offset).",
