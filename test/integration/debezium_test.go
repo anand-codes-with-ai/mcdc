@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 
@@ -42,7 +43,8 @@ func TestDebeziumFormatEndToEnd(t *testing.T) {
 		t.Fatal(err)
 	}
 	got = e.debeziumEvents(len(want))
-	if fmt.Sprint(got) != fmt.Sprint(want) {
+	// Order is only guaranteed per key (per partition): compare per _id.
+	if perKey(got) != perKey(want) {
 		t.Fatalf("got  %v\nwant %v", got, want)
 	}
 }
@@ -101,4 +103,14 @@ func (e *env) debeziumEvents(n int) []string {
 		})
 	}
 	return out
+}
+
+// perKey groups "op id ..." events by id, keeping their order within an id.
+func perKey(evs []string) string {
+	m := map[string][]string{}
+	for _, ev := range evs {
+		id := strings.Fields(ev)[1]
+		m[id] = append(m[id], ev)
+	}
+	return fmt.Sprint(m) // fmt sorts map keys
 }
