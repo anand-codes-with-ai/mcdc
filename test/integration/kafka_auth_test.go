@@ -97,8 +97,7 @@ func TestKafkaTLSAndSASL(t *testing.T) {
 		"untrusted server": {func(k *config.Kafka) { k.TLS.CAFile = otherCA }, "certificate"},
 	} {
 		t.Run(name, func(t *testing.T) {
-			bad := *e
-			bad.t = t
+			bad := &env{t: t, cfg: e.cfg, db: e.db, adm: e.adm, kopts: e.kopts}
 			tc.change(&bad.cfg.Kafka)
 			err := bad.start().wait(t)
 			if err == nil || !strings.Contains(err.Error(), tc.want) {
