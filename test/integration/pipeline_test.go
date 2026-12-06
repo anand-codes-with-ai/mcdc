@@ -34,6 +34,17 @@ type env struct {
 	adm   *kadm.Client
 	probe int
 	logs  syncBuffer // pipeline log output, also copied to stderr
+	kopts []kgo.Opt  // connect to the env's brokers (TLS, SASL)
+}
+
+// client returns a Kafka client for the env's brokers with extra options.
+func (e *env) client(extra ...kgo.Opt) *kgo.Client {
+	e.t.Helper()
+	cl, err := kgo.NewClient(append(slices.Clip(e.kopts), extra...)...)
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	return cl
 }
 
 type syncBuffer struct {
@@ -61,13 +72,24 @@ func newEnv(t *testing.T, collections ...string) *env {
 // newEnvOn is newEnv against other Kafka brokers, such as a kfake cluster.
 func newEnvOn(t *testing.T, brokers []string, collections ...string) *env {
 	t.Helper()
+	return newEnvKafka(t, config.Kafka{Brokers: brokers}, collections...)
+}
+
+// newEnvKafka is newEnv with Kafka connection settings (brokers, TLS, SASL).
+func newEnvKafka(t *testing.T, k config.Kafka, collections ...string) *env {
+	t.Helper()
 	name := fmt.Sprintf("%s-%d", strings.ReplaceAll(strings.ToLower(t.Name()), "/", "-"), time.Now().UnixNano())
 	mc, err := mongo.Connect(options.Client().ApplyURI(mongoURI))
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { mc.Disconnect(context.Background()) })
-	kc, err := kgo.NewClient(kgo.SeedBrokers(brokers...))
+	k.TopicPrefix, k.MaxRecordBytes, k.ClientID = name, 1_000_000, "mcdc-test"
+	kopts, err := pipeline.KafkaOpts(context.Background(), k)
+	if err != nil {
+		t.Fatal(err)
+	}
+	kc, err := kgo.NewClient(kopts...)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -76,14 +98,14 @@ func newEnvOn(t *testing.T, brokers []string, collections ...string) *env {
 	cfg := config.Pipeline{
 		ID:            name,
 		Mongo:         config.Mongo{URI: mongoURI, Database: "db" + fmt.Sprint(time.Now().UnixNano()), Collections: collections},
-		Kafka:         config.Kafka{Brokers: brokers, TopicPrefix: name, MaxRecordBytes: 1_000_000},
+		Kafka:         k,
 		Format:        "raw",
 		Images:        "auto",
 		OnHistoryLost: "fail",
 		OnOversize:    "fail",
 		Snapshot:      "initial",
 	}
-	return &env{t: t, cfg: cfg, db: mc.Database(cfg.Mongo.Database), adm: kadm.NewClient(kc)}
+	return &env{t: t, cfg: cfg, db: mc.Database(cfg.Mongo.Database), adm: kadm.NewClient(kc), kopts: kopts}
 }
 
 func (e *env) topic(coll string) string {
@@ -158,11 +180,8 @@ func (e *env) consume(done func([]event) bool) []event {
 	for i, c := range e.cfg.Mongo.Collections {
 		topics[i] = e.topic(c)
 	}
-	cl, err := kgo.NewClient(kgo.SeedBrokers(e.cfg.Kafka.Brokers...), kgo.ConsumeTopics(topics...),
+	cl := e.client(kgo.ConsumeTopics(topics...),
 		kgo.ConsumeResetOffset(kgo.NewOffset().AtStart()), kgo.FetchIsolationLevel(kgo.ReadCommitted()), kgo.FetchMaxWait(200*time.Millisecond))
-	if err != nil {
-		e.t.Fatal(err)
-	}
 	defer cl.Close()
 	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 	defer cancel()
@@ -192,11 +211,8 @@ func isProbe(ev event) bool { s, ok := ev.Key.ID.(string); return ok && strings.
 func (e *env) waitStreaming() {
 	e.t.Helper()
 	coll := e.db.Collection(e.cfg.Mongo.Collections[0])
-	cl, err := kgo.NewClient(kgo.SeedBrokers(e.cfg.Kafka.Brokers...), kgo.ConsumeTopics(e.topic(e.cfg.Mongo.Collections[0])),
+	cl := e.client(kgo.ConsumeTopics(e.topic(e.cfg.Mongo.Collections[0])),
 		kgo.ConsumeResetOffset(kgo.NewOffset().AtStart()), kgo.FetchIsolationLevel(kgo.ReadCommitted()), kgo.FetchMaxWait(200*time.Millisecond))
-	if err != nil {
-		e.t.Fatal(err)
-	}
 	defer cl.Close()
 	deadline := time.Now().Add(60 * time.Second)
 	for time.Now().Before(deadline) {
@@ -255,7 +271,7 @@ func TestPipelineEndToEnd(t *testing.T) {
 	// One consumer per collection: the collection is in the topic name.
 	got := map[string][]string{}
 	for _, c := range []string{"a", "b"} {
-		sub := &env{t: t, cfg: e.cfg}
+		sub := &env{t: t, cfg: e.cfg, kopts: e.kopts}
 		sub.cfg.Mongo.Collections = []string{c}
 		for _, ev := range sub.consume(func(evs []event) bool { return len(evs) >= total/2 }) {
 			k := fmt.Sprintf("%s/%v", c, ev.Key.ID)

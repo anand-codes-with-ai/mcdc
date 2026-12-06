@@ -94,6 +94,17 @@ pipelines:                      # one or more; each has its own change stream
       brokers: ["host:9092"]    # required
       topic_prefix: shop        # required; topics are <prefix>.<db>.<collection>
       max_record_bytes: 1000000 # your broker's or topic's max message size
+      client_id: mcdc
+      tls:
+        enabled: false
+        ca_file: ""             # PEM; default: the system's trusted roots
+        cert_file: ""           # client certificate (mTLS), with key_file
+        key_file: ""
+        insecure_skip_verify: false # never in production
+      sasl:
+        mechanism: ""           # plain | scram-sha-256 | scram-sha-512 | aws-msk-iam
+        username: ""
+        password: ""            # use ${ENV_VAR}, see below
     format: debezium            # debezium | raw
     debezium:
       schemas: true             # {schema, payload} wrapper, like JsonConverter schemas.enable
@@ -110,6 +121,30 @@ http:
 ```
 
 Unknown keys are rejected, and mcdc reports every config error at once.
+
+**Secrets from the environment.** Any value can use `${NAME}` or
+`${NAME:-default}`; mcdc expands them when it loads the file. A variable that
+is not set and has no default is an error, never an empty string. Write `$$`
+for a literal `$`. Inside `{ }` flow mappings, quote the value:
+`{password: "${KAFKA_PASSWORD}"}`.
+
+```yaml
+    mongo:
+      uri: "mongodb://mcdc:${MONGO_PASSWORD}@mongo1:27017/?replicaSet=rs0"
+    kafka:
+      tls: {enabled: true}
+      sasl:
+        mechanism: scram-sha-512
+        username: mcdc
+        password: ${KAFKA_PASSWORD}
+```
+
+**Kafka authentication.** TLS and SASL PLAIN / SCRAM are tested end to end
+(`TestKafkaTLSAndSASL`). `aws-msk-iam` takes credentials from the AWS SDK's
+default chain (environment, shared profile, EKS web identity, container or
+instance role) and needs `tls.enabled: true`; it is **untested** against
+real MSK so far. Wrong credentials or an untrusted broker certificate stop
+mcdc at once with an error naming the setting, instead of retrying.
 
 ## Delivery guarantee
 

@@ -18,6 +18,7 @@ package pipeline
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -90,19 +91,26 @@ func Run(ctx context.Context, cfg config.Pipeline, log *slog.Logger) error {
 	}
 	defer mc.Disconnect(context.WithoutCancel(ctx))
 
-	admin, err := kgo.NewClient(kgo.SeedBrokers(cfg.Kafka.Brokers...))
+	kopts, err := KafkaOpts(ctx, cfg.Kafka)
+	if err != nil {
+		return &Fatal{fmt.Errorf("kafka: %w", err)}
+	}
+	admin, err := kgo.NewClient(kopts...)
 	if err != nil {
 		return &Fatal{fmt.Errorf("kafka: %w", err)}
 	}
 	defer admin.Close()
 
-	p := &pipeline{cfg: cfg, log: log, db: mc.Database(cfg.Mongo.Database), adm: kadm.NewClient(admin)}
+	p := &pipeline{cfg: cfg, log: log, db: mc.Database(cfg.Mongo.Database), adm: kadm.NewClient(admin), kopts: kopts}
 	metrics.Start(cfg.ID)
 	backoff := backoffMin
 	for {
 		progressed, err := p.runOnce(ctx)
 		if ctx.Err() != nil {
 			return nil
+		}
+		if msg := authError(err); msg != "" {
+			return &Fatal{fmt.Errorf("kafka: %s: %w", msg, err)}
 		}
 		if _, ok := errors.AsType[*Fatal](err); ok {
 			return err
@@ -126,6 +134,8 @@ type pipeline struct {
 	log *slog.Logger
 	db  *mongo.Database
 	adm *kadm.Client
+	// kopts connect to the brokers (TLS, SASL); every Kafka client uses them.
+	kopts []kgo.Opt
 }
 
 func (p *pipeline) topic(coll string) string {
@@ -171,15 +181,14 @@ func (p *pipeline) runOnce(ctx context.Context) (progressed bool, err error) {
 	// A new producer for every run: its InitProducerID bumps the epoch, which
 	// fences older producers and aborts any transaction left open by a
 	// crashed or failed run. Abort errors on the old producer don't matter.
-	kc, err := kgo.NewClient(
-		kgo.SeedBrokers(p.cfg.Kafka.Brokers...),
+	kc, err := kgo.NewClient(append(slices.Clip(p.kopts),
 		kgo.TransactionalID(TransactionalID(p.cfg.ID)),
 		// Batches must fit the broker's limit, which is what max_record_bytes is.
 		kgo.ProducerBatchMaxBytes(int32(p.cfg.Kafka.MaxRecordBytes)),
 		// ProduceSync hands over a whole batch at once, so lingering only
 		// adds latency to every transaction (franz-go defaults to 10ms).
 		kgo.ProducerLinger(0),
-	)
+	)...)
 	if err != nil {
 		return false, &Fatal{fmt.Errorf("kafka: %w", err)}
 	}
@@ -189,7 +198,7 @@ func (p *pipeline) runOnce(ctx context.Context) (progressed bool, err error) {
 	if err := p.commit(ctx, kc, []*kgo.Record{marker}); err != nil {
 		return false, fmt.Errorf("startup transaction: %w", err)
 	}
-	st, err := offsets.Load(ctx, p.cfg.Kafka.Brokers, p.cfg.ID, marker.Offset)
+	st, err := offsets.Load(ctx, p.kopts, p.cfg.ID, marker.Offset)
 	if err != nil {
 		return false, err
 	}
@@ -391,6 +400,21 @@ func (p *pipeline) commit(ctx context.Context, kc *kgo.Client, recs []*kgo.Recor
 func abort(ctx context.Context, kc *kgo.Client) {
 	_ = kc.AbortBufferedRecords(ctx)
 	_ = kc.EndTransaction(ctx, kgo.TryAbort)
+}
+
+// authError names errors that retrying cannot fix: bad credentials or a
+// broker certificate that is not trusted. "" for anything else.
+func authError(err error) string {
+	var cv *tls.CertificateVerificationError
+	switch {
+	case err == nil:
+		return ""
+	case errors.Is(err, kerr.SaslAuthenticationFailed):
+		return "SASL authentication failed: check kafka.sasl"
+	case errors.As(err, &cv):
+		return "the broker's TLS certificate is not trusted: check kafka.tls.ca_file"
+	}
+	return ""
 }
 
 func kafkaErr(op string, err error) error {
