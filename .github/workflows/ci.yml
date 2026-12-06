@@ -26,30 +26,43 @@ jobs:
       fail-fast: false
       matrix:
         mongo: ["7.0", "8.0", "9.0"]
+        broker: [redpanda]
+        include:
+          - mongo: "8.0"
+            broker: kafka
+    name: integration (${{ matrix.mongo }}, ${{ matrix.broker }})
     env:
       MONGO_VERSION: ${{ matrix.mongo }}
+      MCDC_BROKER: ${{ matrix.broker == 'kafka' && 'localhost:29092' || 'localhost:19092' }}
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-go@v7
         with:
           go-version: stable
-      - run: docker compose -f deploy/docker-compose.yml up -d --wait
+      - run: docker compose -f deploy/docker-compose.yml --profile ${{ matrix.broker }} up -d --wait mongo ${{ matrix.broker }}
       - run: go test -race -tags integration -v ./test/integration/
       - if: failure()
         run: docker compose -f deploy/docker-compose.yml logs
 
   chaos:
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        broker: [redpanda, kafka]
+    name: chaos (${{ matrix.broker }})
     env:
       MONGO_VERSION: "8.0"
       MCDC_CHAOS_KILLS: "25"
       MCDC_BURST_DOCS: "50000"
+      MCDC_BROKER: ${{ matrix.broker == 'kafka' && 'localhost:29092' || 'localhost:19092' }}
+      MCDC_BROKER_SERVICE: ${{ matrix.broker }}
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-go@v7
         with:
           go-version: stable
-      - run: docker compose -f deploy/docker-compose.yml up -d --wait
+      - run: docker compose -f deploy/docker-compose.yml --profile ${{ matrix.broker }} up -d --wait mongo ${{ matrix.broker }}
       - run: go test -tags chaos -v -timeout 30m ./test/chaos/
       - if: failure()
         run: docker compose -f deploy/docker-compose.yml logs

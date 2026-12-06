@@ -17,13 +17,19 @@ YAML file, exactly-once into Kafka, Debezium-compatible events.
 - **Observable.** Prometheus `/metrics` (including lag) and `/healthz`.
 
 **Status:** v0.1.0, the first release. MongoDB 6.0+ replica sets; CI tests
-MongoDB 7.0, 8.0 and 9.0 against Redpanda. Sharded clusters are not
+MongoDB 7.0, 8.0 and 9.0 against Redpanda, and MongoDB 8.0 against Apache
+Kafka 4.3 (KRaft). Sharded clusters are not
 supported yet ([limitations](#limitations)).
 
 ## Quick start
 
 You need a MongoDB 6.0+ **replica set** (change streams need the oplog) and
 Kafka or Redpanda with transactions enabled, which is the default for both.
+On Apache Kafka with fewer than 3 brokers, set
+`transaction.state.log.replication.factor` and
+`transaction.state.log.min.isr` to at most the broker count: the defaults (3
+and 2) leave transactions without a coordinator. mcdc then logs that hint
+after about a minute and keeps retrying.
 The MongoDB user needs the `read` role on the database.
 
 **1. Install** a binary from the
@@ -171,8 +177,9 @@ a 200,000-document snapshot.
 ## Chaos test results
 
 Correctness is the product, so every pull request runs these against the real
-mcdc binary, MongoDB 8.0 and Redpanda in CI. Numbers from the CI run of the
-last change before v0.1.0:
+mcdc binary and MongoDB 8.0 in CI, once against Redpanda and once against
+Apache Kafka 4.3. Numbers from the Redpanda CI run of the last change before
+v0.1.0:
 
 | Test | What happens | Volume | Lost | Duplicated | Reordered |
 |---|---|---|---|---|---|

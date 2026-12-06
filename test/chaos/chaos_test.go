@@ -38,7 +38,7 @@ import (
 
 var (
 	mongoURI = cmp.Or(os.Getenv("MCDC_MONGO_URI"), "mongodb://localhost:27017/?replicaSet=rs0")
-	broker   = "localhost:19092"
+	broker   = cmp.Or(os.Getenv("MCDC_BROKER"), "localhost:19092")
 	bin      string // path of the mcdc binary built by TestMain
 )
 

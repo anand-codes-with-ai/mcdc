@@ -5,6 +5,7 @@ package integration
 import (
 	"context"
 	"fmt"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -73,4 +74,41 @@ func TestPipelineFailedCommitsAreReplayedOnce(t *testing.T) {
 		t.Fatal("no commit was failed; the test did not exercise the abort path")
 	}
 	t.Logf("%d of %d commits failed and were replayed", failed.Load(), commits.Load())
+}
+
+// A broker that never provides a transaction coordinator (a single broker
+// left at the default transaction.state.log.replication.factor=3) makes
+// mcdc log why within the startup timeout, instead of waiting silently.
+func TestNoTransactionCoordinatorIsExplained(t *testing.T) {
+	c, err := kfake.NewCluster(kfake.NumBrokers(1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	c.ControlKey(int16(kmsg.FindCoordinator), func(req kmsg.Request) (kmsg.Response, error, bool) {
+		c.KeepControl()
+		r := req.(*kmsg.FindCoordinatorRequest)
+		if r.CoordinatorType != 1 { // transaction coordinators only
+			return nil, nil, false
+		}
+		resp := r.ResponseKind().(*kmsg.FindCoordinatorResponse)
+		resp.Version = r.Version
+		resp.ErrorCode = kerr.CoordinatorNotAvailable.Code
+		for _, k := range r.CoordinatorKeys {
+			resp.Coordinators = append(resp.Coordinators, kmsg.FindCoordinatorResponseCoordinator{Key: k, ErrorCode: kerr.CoordinatorNotAvailable.Code})
+		}
+		return resp, nil, true
+	})
+
+	e := newEnvOn(t, c.ListenAddrs(), "a")
+	e.createTopics()
+	r := e.start()
+	defer r.stop()
+	deadline := time.Now().Add(90 * time.Second)
+	for !strings.Contains(e.logs.String(), "transaction.state.log.replication.factor") {
+		if time.Now().After(deadline) {
+			t.Fatalf("no coordinator hint in the logs:\n%s", e.logs.String())
+		}
+		time.Sleep(time.Second)
+	}
 }
