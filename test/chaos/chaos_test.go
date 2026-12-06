@@ -382,6 +382,14 @@ func TestChaosKill9(t *testing.T) {
 	}
 	want := stopWriters()
 	writeTime := time.Since(start)
+	// The last process may be one set to crash itself at a later commit. It
+	// would then stop before catching up, and nothing would restart it.
+	select {
+	case <-p.done:
+	default:
+		s.kill(p)
+	}
+	p = s.start()
 
 	total := 0
 	for _, ops := range want {
