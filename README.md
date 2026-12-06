@@ -314,6 +314,23 @@ inside a split event, so a saved offset always points after a whole event.
 MongoDB cannot split a single field over 16 MB. `images: update_lookup`
 makes events smaller, since it carries no pre-image.
 
+### Inspecting and resetting a pipeline's offset
+
+```sh
+mcdc offsets show  -config mcdc.yaml [-pipeline shop]   # read-only
+mcdc offsets reset -config mcdc.yaml  -pipeline shop -yes
+```
+
+`show` prints the committed position of each pipeline (the offsets record:
+resume token, or snapshot progress). It does not disturb a running mcdc.
+
+`reset` deletes one pipeline's position: its next run starts like a new
+pipeline, and with `snapshot: initial` sends every document again as read
+events. Use it after `ChangeStreamHistoryLost` with `on_history_lost: fail`.
+Stop mcdc first. If it is still running, the reset fences it (same
+transactional ID) and it stops with a fenced error, so it cannot overwrite
+the reset. Without `-yes`, `reset` only says what it would do.
+
 ## Load and scaling
 
 - **Bursts.** Batches grow with load, up to 5000 events or 8 MiB, one Kafka
