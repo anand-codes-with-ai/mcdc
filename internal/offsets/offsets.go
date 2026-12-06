@@ -23,14 +23,25 @@ const Topic = "__mcdc_offsets"
 // which brokers abort a transaction left open.
 const loadTimeout = 2 * time.Minute
 
-// State is where a pipeline is. Exactly one phase applies:
-//   - Snapshot != nil: the initial snapshot is in progress.
+// State is where a pipeline is.
 //   - Token != nil: streaming; resume after Token.
-//   - StartAt != nil: the snapshot is done; start streaming at StartAt.
+//   - StartAt != nil: start streaming at StartAt (a snapshot just finished).
+//   - Snapshot != nil: a snapshot is in progress. With neither Token nor
+//     StartAt it is the initial snapshot; otherwise it copies collections
+//     added to the config, and streaming then continues from Token/StartAt.
 type State struct {
 	Token    bson.Raw
 	StartAt  *bson.Timestamp
 	Snapshot *Snapshot
+
+	// Database and Collections are what the stream position covers. They
+	// are empty in records written by mcdc v0.1.
+	Database    string
+	Collections []string
+	// Skip holds collections whose documents were copied by a snapshot at
+	// the given time while the stream was behind it: their change events at
+	// or before that time are already in the snapshot and are dropped.
+	Skip map[string]bson.Timestamp
 }
 
 // Snapshot is the progress of an initial snapshot.
@@ -46,12 +57,19 @@ type Snapshot struct {
 	LastID      bson.Raw // {"_id": <last _id emitted>} in Collection
 }
 
+// version 2 adds database, collections and skip. Version 1 records still
+// decode; mcdc v0.1 refuses version 2 records instead of misreading them.
+const version = 2
+
 type value struct {
-	V           int             `json:"v"`
-	ResumeToken json.RawMessage `json:"resume_token,omitempty"` // canonical Extended JSON
-	StartAt     *timestamp      `json:"start_at,omitempty"`
-	Snapshot    *snapshotValue  `json:"snapshot,omitempty"`
-	UpdatedAt   time.Time       `json:"updated_at"`
+	V           int                  `json:"v"`
+	ResumeToken json.RawMessage      `json:"resume_token,omitempty"` // canonical Extended JSON
+	StartAt     *timestamp           `json:"start_at,omitempty"`
+	Snapshot    *snapshotValue       `json:"snapshot,omitempty"`
+	Database    string               `json:"database,omitempty"`
+	Collections []string             `json:"collections,omitempty"`
+	Skip        map[string]timestamp `json:"skip,omitempty"`
+	UpdatedAt   time.Time            `json:"updated_at"`
 }
 
 type timestamp struct {
@@ -69,7 +87,13 @@ type snapshotValue struct {
 
 // Record builds the offsets record that stores st for pipelineID.
 func Record(pipelineID string, st State, now time.Time) (*kgo.Record, error) {
-	v := value{V: 1, UpdatedAt: now.UTC()}
+	v := value{V: version, Database: st.Database, Collections: st.Collections, UpdatedAt: now.UTC()}
+	for coll, t := range st.Skip {
+		if v.Skip == nil {
+			v.Skip = map[string]timestamp{}
+		}
+		v.Skip[coll] = timestamp{t.T, t.I}
+	}
 	var err error
 	if st.Token != nil {
 		if v.ResumeToken, err = bson.MarshalExtJSON(st.Token, true, false); err != nil {
@@ -115,10 +139,16 @@ func decode(b []byte) (*State, error) {
 	if err := json.Unmarshal(b, &v); err != nil {
 		return nil, fmt.Errorf("decode offsets record: %w", err)
 	}
-	if v.V != 1 {
+	if v.V != 1 && v.V != version {
 		return nil, fmt.Errorf("offsets record version %d is not supported", v.V)
 	}
-	st := &State{}
+	st := &State{Database: v.Database, Collections: v.Collections}
+	for coll, t := range v.Skip {
+		if st.Skip == nil {
+			st.Skip = map[string]bson.Timestamp{}
+		}
+		st.Skip[coll] = bson.Timestamp{T: t.T, I: t.I}
+	}
 	if v.ResumeToken != nil {
 		if err := bson.UnmarshalExtJSON(v.ResumeToken, true, &st.Token); err != nil {
 			return nil, fmt.Errorf("decode resume token: %w", err)

@@ -184,7 +184,26 @@ existing documents of its collections, as events with `operationType: "read"`
 - `on_history_lost: resnapshot` deletes the pipeline's offset and snapshots
   again when its resume point has left the oplog. Consumers then receive read
   events for every document again. The default, `fail`, stops mcdc.
-- Collections added to the config later are not snapshotted.
+
+### Changing the collection list
+
+You can edit `collections` and restart mcdc; the pipeline keeps its offset.
+
+- **Added collections** get a snapshot of their own at a new time T2: their
+  documents arrive as read events, and their changes at or before T2 are
+  dropped because the snapshot already holds them. The other collections
+  pause while it runs, then continue from their saved position, so nothing
+  is lost or repeated. This also works while the initial snapshot is still
+  running.
+- **Removed collections** are no longer streamed. Adding one back later
+  snapshots it again.
+- With `snapshot: never`, added collections only stream changes from their
+  saved position onwards.
+- **Changing `database`** is refused: use a new pipeline `id`.
+
+The saved stream position does not move during an added-collection
+snapshot, so, as with the initial snapshot, the oplog must still hold it
+when the snapshot ends.
 
 ## Event formats
 
@@ -310,12 +329,18 @@ for its own delivery guarantees.
 - **Sharded clusters** are not supported.
 - **One change stream per pipeline**, so one pipeline has a throughput
   ceiling; split collections across pipelines to scale out.
-- **Collections added to a pipeline later** are not snapshotted.
 - **DDL events are ignored.** Dropping a collection produces no delete
   events; dropping or renaming the database stops mcdc.
 - **Kafka-protocol brokers only**, JSON only (no Avro or Schema Registry).
 - **Debezium compatibility** has the known differences listed
   [above](#format-debezium-default).
+
+## Upgrading
+
+- **From v0.1:** existing offsets keep working. The first restart assumes
+  the saved offset covers the collections in the config. New offsets
+  records use version 2, which v0.1 refuses to read, so after upgrading
+  you cannot go back to v0.1 without resetting the offset.
 
 ## Development
 

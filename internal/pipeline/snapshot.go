@@ -3,6 +3,7 @@ package pipeline
 import (
 	"context"
 	"fmt"
+	"maps"
 	"slices"
 	"time"
 
@@ -19,8 +20,15 @@ import (
 
 var byID = bson.D{{Key: "_id", Value: 1}}
 
-// snapshot copies every configured collection into Kafka as read events and
-// returns the state to stream from: right after the snapshot time T.
+// snapshot copies collections into Kafka as read events and returns the
+// state to stream from.
+//
+// The initial snapshot (st has no stream position) copies every configured
+// collection, then streaming starts right after the snapshot time T.
+// Otherwise it copies only collections added to the config since st was
+// written: streaming then continues from st's position, and change events
+// of the added collections at or before T are skipped, since the snapshot
+// already holds them.
 //
 // Reads use a MongoDB snapshot session at T, so the copy is the exact state
 // at T and the stream continues with the first change after it: no overlap.
@@ -32,7 +40,37 @@ var byID = bson.D{{Key: "_id", Value: 1}}
 //
 // Each chunk of documents is committed with the snapshot's progress in one
 // Kafka transaction, so a restart resumes the snapshot exactly where it was.
-func (p *pipeline) snapshot(ctx context.Context, kc *kgo.Client, sn *offsets.Snapshot) (offsets.State, error) {
+// The collections to copy are worked out again on every run, so config
+// changes during a snapshot are picked up.
+func (p *pipeline) snapshot(ctx context.Context, kc *kgo.Client, st offsets.State) (offsets.State, error) {
+	sn := st.Snapshot
+	initial := st.Token == nil && st.StartAt == nil
+	targets := p.cfg.Mongo.Collections
+	if !initial {
+		targets = added(p.cfg.Mongo.Collections, st.Collections)
+	}
+	allDone := func() bool {
+		for _, c := range targets {
+			if !slices.Contains(sn.Done, c) {
+				return false
+			}
+		}
+		return true
+	}
+	final := func() offsets.State {
+		if initial {
+			return offsets.State{StartAt: new(source.After(sn.ClusterTime)), Database: p.cfg.Mongo.Database, Collections: p.cfg.Mongo.Collections}
+		}
+		skip := maps.Clone(st.Skip)
+		if skip == nil {
+			skip = map[string]bson.Timestamp{}
+		}
+		for _, c := range targets {
+			skip[c] = sn.ClusterTime
+		}
+		return offsets.State{Token: st.Token, StartAt: st.StartAt, Database: p.cfg.Mongo.Database, Collections: p.cfg.Mongo.Collections, Skip: skip}
+	}
+
 	var sess *mongo.Session
 	endSession := func() {
 		if sess != nil {
@@ -66,9 +104,9 @@ func (p *pipeline) snapshot(ctx context.Context, kc *kgo.Client, sn *offsets.Sna
 
 	metrics.SnapshotInProgress.WithLabelValues(p.cfg.ID).Set(1)
 	defer metrics.SnapshotInProgress.WithLabelValues(p.cfg.ID).Set(0)
-	p.log.Info("snapshot", "resuming", sn.ClusterTime != (bson.Timestamp{}), "point_in_time", sn.PointInTime,
-		"done", sn.Done, "collection", sn.Collection)
-	for _, coll := range p.cfg.Mongo.Collections {
+	p.log.Info("snapshot", "initial", initial, "collections", targets, "resuming", sn.ClusterTime != (bson.Timestamp{}),
+		"point_in_time", sn.PointInTime, "done", sn.Done, "collection", sn.Collection)
+	for _, coll := range targets {
 		if slices.Contains(sn.Done, coll) {
 			continue
 		}
@@ -90,18 +128,19 @@ func (p *pipeline) snapshot(ctx context.Context, kc *kgo.Client, sn *offsets.Sna
 				return offsets.State{}, err
 			}
 
-			next := offsets.State{Snapshot: sn}
+			next := st
+			next.Snapshot = sn
 			if done {
 				sn.Done, sn.Collection, sn.LastID = append(sn.Done, coll), "", nil
-				if len(sn.Done) == len(p.cfg.Mongo.Collections) {
-					next = offsets.State{StartAt: new(source.After(sn.ClusterTime))}
-				}
 			} else {
 				if sn.LastID, err = bson.Marshal(bson.D{{Key: "_id", Value: docs[len(docs)-1].Lookup("_id")}}); err != nil {
 					return offsets.State{}, err
 				}
 			}
-			lastOfSnapshot := done && len(sn.Done) == len(p.cfg.Mongo.Collections)
+			lastOfSnapshot := done && allDone()
+			if lastOfSnapshot {
+				next = final()
+			}
 			recs, err := p.readRecords(coll, docs, next, lastOfSnapshot)
 			if err != nil {
 				return offsets.State{}, err
@@ -126,7 +165,18 @@ func (p *pipeline) snapshot(ctx context.Context, kc *kgo.Client, sn *offsets.Sna
 		}
 	}
 	p.log.Info("snapshot done", "cluster_time", sn.ClusterTime, "point_in_time", sn.PointInTime)
-	return offsets.State{StartAt: new(source.After(sn.ClusterTime))}, nil
+	return final(), nil
+}
+
+// added returns the collections in config that are not in covered, in config order.
+func added(config, covered []string) []string {
+	var out []string
+	for _, c := range config {
+		if !slices.Contains(covered, c) {
+			out = append(out, c)
+		}
+	}
+	return out
 }
 
 // majorityTime returns the newest majority-committed cluster time: a snapshot
