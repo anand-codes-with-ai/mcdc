@@ -3,8 +3,10 @@
 package chaos
 
 import (
+	"cmp"
 	"context"
 	"fmt"
+	"os"
 	"os/exec"
 	"testing"
 	"time"
@@ -54,7 +56,7 @@ func TestKafkaOutage(t *testing.T) {
 	s.waitStreaming()
 	stopWriters := s.startWriters()
 	time.Sleep(3 * time.Second)
-	resume := pause(t, "redpanda")
+	resume := pause(t, cmp.Or(os.Getenv("MCDC_BROKER_SERVICE"), "redpanda"))
 	time.Sleep(40 * time.Second)
 	resume()
 	time.Sleep(5 * time.Second)

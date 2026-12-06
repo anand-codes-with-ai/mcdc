@@ -28,7 +28,7 @@ import (
 // Override with MCDC_MONGO_URI when the compose stack runs on another port.
 var mongoURI = cmp.Or(os.Getenv("MCDC_MONGO_URI"), "mongodb://localhost:27017/?replicaSet=rs0")
 
-const broker = "localhost:19092"
+var broker = cmp.Or(os.Getenv("MCDC_BROKER"), "localhost:19092")
 
 // A database-level change stream filtered by ns sees inserts, and a stream
 // reopened with startAfter(token) continues right after that event.

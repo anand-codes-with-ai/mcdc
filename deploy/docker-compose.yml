@@ -1,5 +1,8 @@
 # Local dev / integration stack: single-node MongoDB replica set + single Redpanda broker.
 #   docker compose -f deploy/docker-compose.yml up -d --wait
+# Apache Kafka instead of Redpanda (CI runs both):
+#   docker compose -f deploy/docker-compose.yml --profile kafka up -d --wait mongo kafka
+#   MCDC_BROKER=localhost:29092 MCDC_BROKER_SERVICE=kafka go test ...
 # MONGO_VERSION selects the MongoDB line (CI runs 7.0, 8.0, 9.0).
 # MONGO_PORT (default 27017) moves MongoDB off a port already in use; mongod
 # listens on the same port inside and outside the container so the replica
@@ -53,3 +56,35 @@ services:
       timeout: 10s
       retries: 30
       start_period: 5s
+
+  kafka:
+    # Single-node KRaft broker. Configured by environment variables only, so
+    # Kafka's defaults apply to everything not set here. Its internal topics
+    # default to replication factor 3, which one broker cannot host: without
+    # the *_REPLICATION_FACTOR / *_MIN_ISR lines below, transactions never
+    # get a coordinator.
+    image: apache/kafka:4.3.1
+    profiles: [kafka]
+    ports: ["29092:29092"]
+    environment:
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka:9093
+      KAFKA_LISTENERS: INTERNAL://:9092,CONTROLLER://:9093,EXTERNAL://:29092
+      KAFKA_ADVERTISED_LISTENERS: INTERNAL://kafka:9092,EXTERNAL://localhost:29092
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: INTERNAL:PLAINTEXT,CONTROLLER:PLAINTEXT,EXTERNAL:PLAINTEXT
+      KAFKA_INTER_BROKER_LISTENER_NAME: INTERNAL
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_SHARE_COORDINATOR_STATE_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_SHARE_COORDINATOR_STATE_TOPIC_MIN_ISR: 1
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+      KAFKA_HEAP_OPTS: -Xmx512m -Xms512m
+    healthcheck:
+      test: ["CMD-SHELL", "/opt/kafka/bin/kafka-broker-api-versions.sh --bootstrap-server localhost:9092 >/dev/null 2>&1"]
+      interval: 3s
+      timeout: 20s
+      retries: 30
+      start_period: 10s

@@ -195,7 +195,17 @@ func (p *pipeline) runOnce(ctx context.Context) (progressed bool, err error) {
 	defer kc.Close()
 
 	marker := offsets.Marker(p.cfg.ID, time.Now())
-	if err := p.commit(ctx, kc, []*kgo.Record{marker}); err != nil {
+	// Bounded: a broker that cannot host transactions makes franz-go wait
+	// for a transaction coordinator forever, with nothing in the logs.
+	mctx, cancel := context.WithTimeout(ctx, commitTimeout)
+	err = p.commit(mctx, kc, []*kgo.Record{marker})
+	cancel()
+	if err != nil {
+		if ctx.Err() == nil && (errors.Is(err, context.DeadlineExceeded) || errors.Is(err, kerr.CoordinatorNotAvailable)) {
+			err = fmt.Errorf("%w; Kafka did not provide a transaction coordinator. On a cluster with fewer than 3 brokers, "+
+				"set transaction.state.log.replication.factor and transaction.state.log.min.isr on the brokers to at most "+
+				"the broker count; also check the brokers allow transactions for transactional.id %s", err, TransactionalID(p.cfg.ID))
+		}
 		return false, fmt.Errorf("startup transaction: %w", err)
 	}
 	st, err := offsets.Load(ctx, p.kopts, p.cfg.ID, marker.Offset)
