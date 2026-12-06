@@ -65,7 +65,7 @@ func TestSnapshotThenStream(t *testing.T) {
 	}
 
 	for coll, ids := range map[string][]any{"a": idsA, "b": idsB} {
-		sub := &env{t: t, cfg: e.cfg}
+		sub := &env{t: t, cfg: e.cfg, kopts: e.kopts}
 		sub.cfg.Mongo.Collections = []string{coll}
 		want := len(ids)
 		if coll == "b" {

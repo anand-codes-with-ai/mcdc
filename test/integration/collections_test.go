@@ -113,7 +113,7 @@ func TestCollectionsChangedDuringSnapshot(t *testing.T) {
 
 	// b and c share _ids, so check each topic on its own.
 	for coll, ids := range map[string][]any{"b": idsB, "c": idsC} {
-		sub := &env{t: t, cfg: e.cfg}
+		sub := &env{t: t, cfg: e.cfg, kopts: e.kopts}
 		sub.cfg.Mongo.Collections = []string{coll}
 		got := byKey(sub.consume(func(evs []event) bool { return len(evs) >= len(ids) }))
 		for _, id := range ids {

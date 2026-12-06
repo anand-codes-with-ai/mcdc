@@ -215,19 +215,19 @@ func Marker(pipelineID string, now time.Time) *kgo.Record {
 // committed marker. Stopping at a committed record we wrote ourselves always
 // ends: stopping at the last stable offset can hang when the log ends in
 // aborted records or transaction markers, which read_committed never returns.
-func Load(ctx context.Context, seeds []string, pipelineID string, until int64) (*State, error) {
+// opts connect to the brokers.
+func Load(ctx context.Context, opts []kgo.Opt, pipelineID string, until int64) (*State, error) {
 	// A transaction the broker has not resolved can hold read_committed
 	// reads back. Give up and let the caller retry rather than hang.
 	ctx, cancel := context.WithTimeout(ctx, loadTimeout)
 	defer cancel()
-	cl, err := kgo.NewClient(
-		kgo.SeedBrokers(seeds...),
+	cl, err := kgo.NewClient(append(opts[:len(opts):len(opts)],
 		kgo.FetchIsolationLevel(kgo.ReadCommitted()),
 		// A read_committed fetch can wait the full fetch.max.wait (default
 		// 5s) for the last stable offset to move; keep startup quick.
 		kgo.FetchMaxWait(200*time.Millisecond),
 		kgo.ConsumePartitions(map[string]map[int32]kgo.Offset{Topic: {0: kgo.NewOffset().AtStart()}}),
-	)
+	)...)
 	if err != nil {
 		return nil, err
 	}

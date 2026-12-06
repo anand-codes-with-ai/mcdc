@@ -9,6 +9,9 @@ pipelines:
       brokers: ["localhost:19092"]
       topic_prefix: shop       # topics: <topic_prefix>.<database>.<collection>
       max_record_bytes: 1000000 # your broker's/topic's max message size
+      # Secured clusters (values can come from the environment: ${NAME}):
+      # tls: {enabled: true, ca_file: /etc/mcdc/ca.pem}
+      # sasl: {mechanism: scram-sha-512, username: mcdc, password: "${KAFKA_PASSWORD}"}
     format: debezium           # debezium | raw
     debezium:
       schemas: true            # wrap events in {schema, payload}
