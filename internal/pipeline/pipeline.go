@@ -22,6 +22,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"slices"
 	"time"
 
@@ -192,23 +193,19 @@ func (p *pipeline) runOnce(ctx context.Context) (progressed bool, err error) {
 	if err != nil {
 		return false, err
 	}
-	if st == nil {
-		if p.cfg.Snapshot == "initial" {
-			st = &offsets.State{Snapshot: &offsets.Snapshot{PointInTime: true}}
-		} else {
-			st = &offsets.State{}
-			p.log.Warn("no committed offset and snapshot: never: streaming from now")
-		}
+	st, err = p.reconcile(st)
+	if err != nil {
+		return false, err
 	}
 	if st.Snapshot != nil {
-		next, err := p.snapshot(ctx, kc, st.Snapshot)
+		next, err := p.snapshot(ctx, kc, *st)
 		if err != nil {
 			return progressed, p.classify(err)
 		}
 		st, progressed = &next, true
 	}
 
-	err = p.stream(ctx, kc, source.Start{Token: st.Token, At: st.StartAt}, &progressed)
+	err = p.stream(ctx, kc, *st, &progressed)
 	if source.IsHistoryLost(err) && p.cfg.OnHistoryLost == "resnapshot" {
 		p.log.Warn("resume point is no longer in the oplog (ChangeStreamHistoryLost): resetting the offset and snapshotting again", "err", err)
 		cctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), commitTimeout)
@@ -221,9 +218,58 @@ func (p *pipeline) runOnce(ctx context.Context) (progressed bool, err error) {
 	return progressed, p.classify(err)
 }
 
-// stream reads the change stream from start and commits each batch with its
-// resume token. It sets *progressed after each commit.
-func (p *pipeline) stream(ctx context.Context, kc *kgo.Client, start source.Start, progressed *bool) error {
+// reconcile compares the committed state with the config and returns what to
+// do: a nil state starts the initial snapshot (or streams from now), and
+// collections added to the config since the state was written get a
+// snapshot of their own. Removed collections are simply no longer streamed.
+func (p *pipeline) reconcile(st *offsets.State) (*offsets.State, error) {
+	cfg := p.cfg.Mongo
+	if st == nil {
+		if p.cfg.Snapshot == "initial" {
+			return &offsets.State{Snapshot: &offsets.Snapshot{PointInTime: true}}, nil
+		}
+		p.log.Warn("no committed offset and snapshot: never: streaming from now")
+		return &offsets.State{Database: cfg.Database, Collections: cfg.Collections}, nil
+	}
+	if st.Database != "" && st.Database != cfg.Database {
+		return nil, fatalf("pipeline %q streamed database %q and the config now says %q: "+
+			"use a new pipeline id for a different database", p.cfg.ID, st.Database, cfg.Database)
+	}
+	if st.Token == nil && st.StartAt == nil {
+		return st, nil // initial snapshot in progress: it reads the config itself
+	}
+	if st.Collections == nil {
+		// Written by mcdc v0.1, which did not record its collections.
+		p.log.Info("offset from mcdc v0.1: assuming it covers the configured collections", "collections", cfg.Collections)
+		st.Database, st.Collections = cfg.Database, cfg.Collections
+		return st, nil
+	}
+	if gone := added(st.Collections, cfg.Collections); len(gone) > 0 {
+		p.log.Info("collections removed from the config: no longer streamed", "collections", gone)
+	}
+	add := added(cfg.Collections, st.Collections)
+	switch {
+	case len(add) == 0:
+		if st.Snapshot != nil {
+			p.log.Info("collections being snapshotted were removed from the config: snapshot cancelled")
+			st.Snapshot = nil
+		}
+		st.Collections = cfg.Collections
+	case p.cfg.Snapshot == "never":
+		p.log.Warn("collections added to the config; snapshot: never, so their existing documents are not copied", "collections", add)
+		st.Snapshot, st.Collections = nil, cfg.Collections
+	case st.Snapshot == nil:
+		p.log.Info("collections added to the config: snapshotting them, then streaming continues", "collections", add)
+		st.Snapshot = &offsets.Snapshot{PointInTime: true}
+	}
+	return st, nil
+}
+
+// stream reads the change stream from st's position and commits each batch
+// with its resume token. It sets *progressed after each commit.
+func (p *pipeline) stream(ctx context.Context, kc *kgo.Client, st offsets.State, progressed *bool) error {
+	start := source.Start{Token: st.Token, At: st.StartAt}
+	skip := st.Skip
 	images, err := source.Images(ctx, p.db, p.cfg.Mongo.Collections, p.cfg.Images)
 	if err != nil {
 		return err
@@ -259,7 +305,7 @@ func (p *pipeline) stream(ctx context.Context, kc *kgo.Client, start source.Star
 		if len(b.Events) == 0 && (b.Token == nil || bytes.Equal(b.Token, saved) || time.Since(savedAt) < heartbeat) {
 			continue
 		}
-		recs, err := p.records(b)
+		recs, nextSkip, err := p.records(b, skip)
 		if err != nil {
 			return err
 		}
@@ -271,7 +317,7 @@ func (p *pipeline) stream(ctx context.Context, kc *kgo.Client, start source.Star
 		if err != nil {
 			return err
 		}
-		saved, savedAt, *progressed = b.Token, time.Now(), true
+		saved, savedAt, skip, *progressed = b.Token, time.Now(), nextSkip, true
 		p.observe(b.Events)
 		prog.add(p.log, b.Events)
 		if ctx.Err() != nil {
@@ -354,18 +400,20 @@ func kafkaErr(op string, err error) error {
 	return fmt.Errorf("%s: %w", op, err)
 }
 
-// records encodes a batch and appends the batch's offsets record.
-func (p *pipeline) records(b source.Batch) ([]*kgo.Record, error) {
+// records encodes a batch and appends the batch's offsets record. Events of a
+// collection in skip at or before its time are dropped: a snapshot already
+// holds them. It returns skip without the entries the stream has passed.
+func (p *pipeline) records(b source.Batch, skip map[string]bson.Timestamp) ([]*kgo.Record, map[string]bson.Timestamp, error) {
 	recs := make([]*kgo.Record, 0, len(b.Events)+1)
 	for _, ev := range b.Events {
 		// A database-level stream is invalidated only when the database is
 		// dropped or renamed. Restarting would hit the same event again.
 		if op, _ := ev.Lookup("operationType").StringValueOK(); op == "invalidate" {
-			return nil, fatalf("change stream invalidated: database %q was dropped or renamed", p.cfg.Mongo.Database)
+			return nil, nil, fatalf("change stream invalidated: database %q was dropped or renamed", p.cfg.Mongo.Database)
 		}
 		coll, _ := ev.Lookup("ns", "coll").StringValueOK()
 		if !slices.Contains(p.cfg.Mongo.Collections, coll) {
-			return nil, fmt.Errorf("event for unexpected collection %q", coll)
+			return nil, nil, fmt.Errorf("event for unexpected collection %q", coll)
 		}
 		var key, val []byte
 		var err error
@@ -375,13 +423,16 @@ func (p *pipeline) records(b source.Batch) ([]*kgo.Record, error) {
 			key, val, err = envelope.Raw(ev)
 		}
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		op, _ := ev.Lookup("operationType").StringValueOK()
 		t, i, _ := ev.Lookup("clusterTime").TimestampOK()
+		if at, ok := skip[coll]; ok && !(bson.Timestamp{T: t, I: i}).After(at) {
+			continue
+		}
 		rec, err := p.dataRecord(coll, op, &bson.Timestamp{T: t, I: i}, key, val)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		recs = append(recs, rec)
 		if op == "delete" && p.cfg.Format == "debezium" && *p.cfg.Debezium.Tombstones {
@@ -389,11 +440,23 @@ func (p *pipeline) records(b source.Batch) ([]*kgo.Record, error) {
 			recs = append(recs, &kgo.Record{Topic: p.topic(coll), Key: key})
 		}
 	}
-	off, err := offsets.Record(p.cfg.ID, offsets.State{Token: b.Token}, time.Now())
-	if err != nil {
-		return nil, err
+	// Events come in cluster time order, so once one is past a skip time no
+	// later event is at or before it.
+	if n := len(b.Events); n > 0 && len(skip) > 0 {
+		t, i, _ := b.Events[n-1].Lookup("clusterTime").TimestampOK()
+		last := bson.Timestamp{T: t, I: i}
+		skip = maps.Clone(skip)
+		maps.DeleteFunc(skip, func(_ string, at bson.Timestamp) bool { return last.After(at) })
+		if len(skip) == 0 {
+			skip = nil
+		}
 	}
-	return append(recs, off), nil
+	st := offsets.State{Token: b.Token, Database: p.cfg.Mongo.Database, Collections: p.cfg.Mongo.Collections, Skip: skip}
+	off, err := offsets.Record(p.cfg.ID, st, time.Now())
+	if err != nil {
+		return nil, nil, err
+	}
+	return append(recs, off), skip, nil
 }
 
 // dlqValue is the record sent to dlq_topic in place of an event too large for
