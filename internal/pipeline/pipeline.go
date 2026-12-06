@@ -573,7 +573,8 @@ func (p *pipeline) classify(err error) error {
 	}
 	if source.IsHistoryLost(err) {
 		return &Fatal{fmt.Errorf("committed resume token is no longer in the oplog (ChangeStreamHistoryLost); "+
-			"delete the offset for pipeline %q to restart from now, or re-snapshot: %w", p.cfg.ID, err)}
+			"run `mcdc offsets reset -pipeline %s` to start over (with snapshot: initial it copies everything again), "+
+			"or set on_history_lost: resnapshot: %w", p.cfg.ID, err)}
 	}
 	return err
 }

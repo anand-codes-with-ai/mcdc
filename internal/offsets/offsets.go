@@ -259,3 +259,45 @@ func deref(s *string) string {
 	}
 	return *s
 }
+
+// Peek returns the latest committed record value for each of pipelineIDs
+// that has one (nil for a tombstone). It reads the whole topic with
+// read_committed and stops at the first empty poll, so it does not fence
+// or wait for a running pipeline; that pipeline may have moved on since.
+func Peek(ctx context.Context, opts []kgo.Opt, pipelineIDs []string) (map[string][]byte, error) {
+	ctx, cancel := context.WithTimeout(ctx, loadTimeout)
+	defer cancel()
+	cl, err := kgo.NewClient(append(opts[:len(opts):len(opts)],
+		kgo.FetchIsolationLevel(kgo.ReadCommitted()),
+		kgo.FetchMaxWait(500*time.Millisecond),
+		kgo.ConsumePartitions(map[string]map[int32]kgo.Offset{Topic: {0: kgo.NewOffset().AtStart()}}),
+	)...)
+	if err != nil {
+		return nil, err
+	}
+	defer cl.Close()
+	want := map[string]bool{}
+	for _, id := range pipelineIDs {
+		want[id] = true
+	}
+	out := map[string][]byte{}
+	for {
+		pctx, pcancel := context.WithTimeout(ctx, 2*time.Second)
+		fetches := cl.PollFetches(pctx)
+		pcancel()
+		if ctx.Err() != nil {
+			return nil, fmt.Errorf("read %s: %w", Topic, ctx.Err())
+		}
+		if err := fetches.Err0(); err != nil && !errors.Is(err, context.DeadlineExceeded) {
+			return nil, fmt.Errorf("read %s: %w", Topic, err)
+		}
+		if fetches.NumRecords() == 0 {
+			return out, nil
+		}
+		fetches.EachRecord(func(r *kgo.Record) {
+			if want[string(r.Key)] {
+				out[string(r.Key)] = r.Value
+			}
+		})
+	}
+}
