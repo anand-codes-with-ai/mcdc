@@ -172,7 +172,7 @@ func TestIdleStreamTokenAdvances(t *testing.T) {
 	db := client.Database("mcdc_smoke")
 	watched := fmt.Sprintf("w%d", time.Now().UnixNano())
 
-	cs, err := source.Open(ctx, db, []string{watched}, "update_lookup", source.Start{}, 100*time.Millisecond)
+	cs, err := source.Open(ctx, db, []string{watched}, "update_lookup", source.Start{}, 100*time.Millisecond, true)
 	if err != nil {
 		t.Fatal(err)
 	}
