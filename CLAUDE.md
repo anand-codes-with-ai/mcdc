@@ -123,6 +123,10 @@ docs, MongoDB manual (change streams).
   Verify Go driver v2 `ChangeStream.ResumeToken()` behavior on empty batches.
 - `updateLookup` returns the current document, not the state at change time.
   Document this.
+- Events over 16 MB fail with BSONObjectTooLarge (10334) unless the stream
+  ends with `$changeStreamSplitLargeEvent` (7.0+, 6.0.9+). Fragments carry
+  `splitEvent {fragment, of}` and each has a token; a middle fragment's
+  token resumes at the next fragment, so only commit tokens after the last.
 
 ### Snapshot (verified 2026-11-29 with probes against MongoDB 7.0)
 - Snapshot session (`SetSnapshot(true)`): `SnapshotTime()` is set after the

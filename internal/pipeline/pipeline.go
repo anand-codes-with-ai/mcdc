@@ -274,12 +274,16 @@ func (p *pipeline) stream(ctx context.Context, kc *kgo.Client, st offsets.State,
 	if err != nil {
 		return err
 	}
-	cs, err := source.Open(ctx, p.db, p.cfg.Mongo.Collections, images, start, batchMaxWait)
+	split, err := source.SplitSupported(ctx, p.db)
+	if err != nil {
+		return err
+	}
+	cs, err := source.Open(ctx, p.db, p.cfg.Mongo.Collections, images, start, batchMaxWait, split)
 	if err != nil {
 		return err
 	}
 	defer cs.Close(context.WithoutCancel(ctx))
-	p.log.Info("streaming", "images", images, "resumed", start.Token != nil, "after_snapshot", start.At != nil,
+	p.log.Info("streaming", "images", images, "split_large_events", split, "resumed", start.Token != nil, "after_snapshot", start.At != nil,
 		"transactional_id", TransactionalID(p.cfg.ID))
 
 	// Read ahead: the next batch is read from Mongo while the current one is
@@ -527,6 +531,11 @@ func (p *pipeline) observe(evs []bson.Raw) {
 func (p *pipeline) classify(err error) error {
 	if err == nil {
 		return nil
+	}
+	if source.IsTooLarge(err) {
+		return &Fatal{fmt.Errorf("a change event is over MongoDB's 16 MB limit and could not be split "+
+			"(splitting needs MongoDB 7.0+ or 6.0.9+, and no single field over 16 MB); "+
+			"images: update_lookup makes events smaller: %w", err)}
 	}
 	if source.IsHistoryLost(err) {
 		return &Fatal{fmt.Errorf("committed resume token is no longer in the oplog (ChangeStreamHistoryLost); "+

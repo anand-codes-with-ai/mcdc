@@ -254,6 +254,7 @@ The change stream event as canonical Extended JSON, keyed by
 | MongoDB unavailable | The driver waits or mcdc restarts from the committed offset | `TestMongoOutage` (MongoDB paused 20 s) |
 | A commit fails or its outcome is unknown | Aborts, then restarts from what Kafka committed | `TestPipelineFailedCommitsAreReplayedOnce` |
 | Event larger than `kafka.max_record_bytes` | `on_oversize: fail` (default) stops mcdc; `dlq` writes a small record to `dlq_topic` instead, in the same transaction | `TestOversizeGoesToDLQ` |
+| Change event over MongoDB's 16 MB limit (e.g. pre- and post-images of a 9 MB document) | Read in fragments with `$changeStreamSplitLargeEvent` and joined, then handled like any event (DLQ or fail when over `max_record_bytes`). Without split support (MongoDB before 6.0.9) mcdc stops with a clear error | `TestSplitEventsAreJoined`, `TestLargeEventGoesToDLQ` |
 | Resume point gone from the oplog | `on_history_lost: fail` (default) stops mcdc; `resnapshot` snapshots again | `TestHistoryLost` (real oplog rollover) |
 | Database dropped or renamed | Stops mcdc | `TestPipelineDatabaseDropIsFatal` |
 | A second mcdc runs the same pipeline | The newer one fences the older, which stops | `TestPipelineSecondInstanceFencesFirst` |
@@ -264,6 +265,12 @@ Kafka's framing. With `on_oversize: dlq`, the DLQ record holds the pipeline,
 database, collection, operation, key, cluster time and size, not the
 document (that is what did not fit). The DLQ topic must exist. Oversize
 events count in `mcdc_dlq_records_total`.
+
+**Events over 16 MB.** On MongoDB 7.0+ and 6.0.9+ mcdc adds
+`$changeStreamSplitLargeEvent` to the change stream. A batch never ends
+inside a split event, so a saved offset always points after a whole event.
+MongoDB cannot split a single field over 16 MB. `images: update_lookup`
+makes events smaller, since it carries no pre-image.
 
 ## Load and scaling
 
